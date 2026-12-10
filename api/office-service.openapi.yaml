@@ -77,6 +77,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '408':
+          $ref: '#/components/responses/UploadTimeout'
         '413':
           $ref: '#/components/responses/InputLimit'
         '415':
@@ -130,6 +132,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '408':
+          $ref: '#/components/responses/UploadTimeout'
         '413':
           $ref: '#/components/responses/InputLimit'
         '415':
@@ -189,6 +193,10 @@ components:
       content: *errorContent
     InputLimit:
       description: 输入或累计展开超过限制。INPUT_LIMIT_EXCEEDED。
+      headers: *errorHeaders
+      content: *errorContent
+    UploadTimeout:
+      description: 未在上传时限内完成文件发送。UPLOAD_TIMEOUT。
       headers: *errorHeaders
       content: *errorContent
     UnsupportedFormat:
