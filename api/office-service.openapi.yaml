@@ -9,9 +9,17 @@ paths:
   /v1/office/parse:
     post:
       operationId: parseDocument
-      summary: 提取全文及原文位置
+      summary: 提取全文、原文位置和可选 Markdown
       description: 支持 DOCX、XLSX，以及带可提取文字的 PDF。
       parameters:
+        - in: query
+          name: includeMarkdown
+          description: >
+            在主文档的 doc.markdown 添加 Markdown 字符串。与 parseAttachments 同时启用时，
+            已解析的附件各自带有 doc.markdown。默认省略 Markdown 字段。
+          schema:
+            type: boolean
+            default: false
         - in: query
           name: parseAttachments
           description: 提取 DOCX 或 XLSX 中支持的第一层嵌入附件。PDF 输入忽略此参数。
@@ -22,7 +30,7 @@ paths:
         $ref: '#/components/requestBodies/DocumentUpload'
       responses:
         '200':
-          description: 已提取全文、结构块或可用的图片及附件标记。
+          description: 已提取全文、结构块或可用的图片及附件标记。示例启用了 includeMarkdown。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/RequestId'
@@ -36,6 +44,12 @@ paths:
                   file_name: 清单.xlsx
                   format: xlsx
                   text: 交换机
+                  markdown: |-
+                    ## 设备清单
+
+                    | 行号 | C |
+                    | --- | --- |
+                    | 8 | 交换机 |
                 blocks:
                   - type: sheet
                     source_location:
@@ -185,7 +199,7 @@ components:
       description: >
         文件无法处理。错误码包括 DOCUMENT_ENCRYPTED、DOCUMENT_CORRUPT、
         DOCUMENT_NO_USABLE_CONTENT、PDF_NO_TEXT_LAYER、DOCUMENT_CONVERSION_FAILED
-        和 RESULT_LIMIT_EXCEEDED。
+        和 RESULT_LIMIT_EXCEEDED。启用 Markdown 时，其 UTF-8 JSON 序列化字节计入整个响应上限。
       headers: *errorHeaders
       content: *errorContent
     CallerBusy:
@@ -239,6 +253,11 @@ components:
         text:
           type: string
           description: 本文件提取的全文。XLSX 只汇总可见工作表和可见行。仅有图片等可用结构块时为空字符串。
+        markdown:
+          type: string
+          description: >
+            仅在 includeMarkdown=true 时返回。采用 CommonMark 和 GFM 表格语法。
+            内容取自当前文档，附件结果分别放在各自的 doc 下，原文坐标在 blocks 中提供。
     Location:
       type: object
       required: [origin]
@@ -305,6 +324,26 @@ components:
             $ref: '#/components/schemas/Block'
         text:
           type: string
+        heading_level:
+          type: integer
+          minimum: 1
+          maximum: 6
+          description: 可识别的 Word 段落标题级别。
+        list_kind:
+          type: string
+          enum: [ordered, unordered]
+          description: 可识别的 Word 列表类型。
+        list_level:
+          type: integer
+          minimum: 1
+          description: 从 1 开始的 Word 列表嵌套级别。
+        list_ordinal:
+          type: integer
+          minimum: 0
+          description: 可解析的 Word 有序列表编号。
+        is_header:
+          type: boolean
+          description: 源 Word 表格的行是否显式标记为表头。
         file_name:
           type: string
           description: 已知的附件或图片基本名。
