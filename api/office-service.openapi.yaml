@@ -1,0 +1,392 @@
+openapi: 3.1.0
+info:
+  title: 通用文档处理服务
+  version: 1.0.0
+  description: 单文件同步解析与 PDF 预览。每个调用系统使用独立凭证。
+security:
+  - bearerAuth: []
+paths:
+  /v1/office/parse:
+    post:
+      operationId: parseDocument
+      summary: 提取全文及原文位置
+      description: 支持 DOCX、XLSX，以及带可提取文字的 PDF。
+      parameters:
+        - in: query
+          name: parseAttachments
+          description: 提取 DOCX 或 XLSX 中支持的第一层嵌入附件。PDF 输入忽略此参数。
+          schema:
+            type: boolean
+            default: false
+      requestBody:
+        $ref: '#/components/requestBodies/DocumentUpload'
+      responses:
+        '200':
+          description: 已提取全文、结构块或可用的图片及附件标记。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParseResult'
+              example:
+                request_id: req_123
+                doc:
+                  file_name: 清单.xlsx
+                  format: xlsx
+                  text: 交换机
+                blocks:
+                  - type: sheet
+                    source_location:
+                      origin: original
+                      sheet_name: 设备清单
+                    merge_ranges: []
+                    children:
+                      - type: sheet_row
+                        source_location:
+                          origin: original
+                          sheet_name: 设备清单
+                          row_number: 8
+                        children:
+                          - type: cell
+                            text: 交换机
+                            value: 交换机
+                            source_location:
+                              origin: original
+                              sheet_name: 设备清单
+                              row_number: 8
+                              cell_address: C8
+                attachments: []
+                warnings: []
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/InputLimit'
+        '415':
+          $ref: '#/components/responses/UnsupportedFormat'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/CallerBusy'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '504':
+          $ref: '#/components/responses/ProcessingTimeout'
+  /v1/office/preview.pdf:
+    post:
+      operationId: previewDocument
+      summary: 生成 PDF 预览
+      description: 支持 DOCX 和 XLSX。包含 Office 正文图片。
+      parameters:
+        - in: query
+          name: renderAttachments
+          description: 将支持的第一层附件生成 PDF 附录。
+          schema:
+            type: boolean
+            default: false
+        - in: query
+          name: download
+          description: 设为 true 时以下载附件形式提供。
+          schema:
+            type: boolean
+            default: false
+      requestBody:
+        $ref: '#/components/requestBodies/DocumentUpload'
+      responses:
+        '200':
+          description: PDF 文件。可恢复的附件转换失败会写入附录索引。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            Content-Disposition:
+              description: 默认 inline，download=true 时为 attachment，含安全编码的文件名。
+              schema:
+                type: string
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/InputLimit'
+        '415':
+          $ref: '#/components/responses/UnsupportedFormat'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/CallerBusy'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '504':
+          $ref: '#/components/responses/ProcessingTimeout'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  requestBodies:
+    DocumentUpload:
+      required: true
+      content:
+        multipart/form-data:
+          schema:
+            type: object
+            required: [file]
+            properties:
+              file:
+                type: string
+                format: binary
+                description: 单个带扩展名的文件。
+  headers:
+    RequestId:
+      description: 服务生成的请求标识。
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: 缺少文件、收到多个文件或参数无效。INVALID_REQUEST。
+      headers: &errorHeaders
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+      content: &errorContent
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResult'
+    Unauthorized:
+      description: Bearer Token 缺失或无效。UNAUTHORIZED。
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestId'
+        WWW-Authenticate:
+          schema:
+            type: string
+            const: Bearer
+      content: *errorContent
+    InputLimit:
+      description: 输入或累计展开超过限制。INPUT_LIMIT_EXCEEDED。
+      headers: *errorHeaders
+      content: *errorContent
+    UnsupportedFormat:
+      description: 当前接口不支持该格式或内容与扩展名不符。UNSUPPORTED_FORMAT。
+      headers: *errorHeaders
+      content: *errorContent
+    Unprocessable:
+      description: >
+        文件无法处理。错误码包括 DOCUMENT_ENCRYPTED、DOCUMENT_CORRUPT、
+        DOCUMENT_NO_USABLE_CONTENT、PDF_NO_TEXT_LAYER、DOCUMENT_CONVERSION_FAILED
+        和 RESULT_LIMIT_EXCEEDED。
+      headers: *errorHeaders
+      content: *errorContent
+    CallerBusy:
+      description: 当前调用方配额已满。CALLER_BUSY。
+      headers: *errorHeaders
+      content: *errorContent
+    InternalError:
+      description: 服务内部异常。INTERNAL_ERROR。
+      headers: *errorHeaders
+      content: *errorContent
+    ServiceUnavailable:
+      description: 全局繁忙、排队超时或依赖不可用。SERVICE_BUSY 或 SERVICE_UNAVAILABLE。
+      headers: *errorHeaders
+      content: *errorContent
+    ProcessingTimeout:
+      description: 文档处理超过执行时限。DOCUMENT_PROCESSING_TIMEOUT。
+      headers: *errorHeaders
+      content: *errorContent
+  schemas:
+    ParseResult:
+      type: object
+      required: [request_id, doc, blocks, attachments, warnings]
+      properties:
+        request_id:
+          type: string
+        doc:
+          $ref: '#/components/schemas/Document'
+        blocks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Block'
+        attachments:
+          type: array
+          description: 已请求展开时的附件结果。关闭展开时此数组为空，Blocks 中仍可含附件标记。
+          items:
+            $ref: '#/components/schemas/Attachment'
+        warnings:
+          type: array
+          items:
+            $ref: '#/components/schemas/Warning'
+    Document:
+      type: object
+      required: [file_name, format, text]
+      properties:
+        file_name:
+          type: string
+          description: 文件基本名。
+        format:
+          type: string
+          enum: [docx, xlsx, pdf]
+        text:
+          type: string
+          description: 本文件提取的全文。XLSX 只汇总可见工作表和可见行。仅有图片等可用结构块时为空字符串。
+    Location:
+      type: object
+      required: [origin]
+      properties:
+        origin:
+          const: original
+        block_index:
+          type: integer
+          minimum: 1
+          description: Word 原始正文块序号。
+        word_table_path:
+          type: array
+          description: Word 表格中的位置。嵌套时按从外到内排列。
+          items:
+            $ref: '#/components/schemas/WordTablePosition'
+        sheet_name:
+          type: string
+        row_number:
+          type: integer
+          minimum: 1
+          description: Excel 原工作表的行号。
+        cell_address:
+          type: string
+          description: Excel 单元格 A1 地址。
+        page_number:
+          type: integer
+          minimum: 1
+          description: PDF 原始页码。
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+          description: PDF 页坐标 [x0, top, x1, bottom]，以应用页面旋转后的可见裁剪区左上角为原点，单位为 pt。
+    WordTablePosition:
+      type: object
+      minProperties: 1
+      properties:
+        row_number:
+          type: integer
+          minimum: 1
+        column_number:
+          type: integer
+          minimum: 1
+        cell_block_index:
+          type: integer
+          minimum: 1
+          description: 单元格内的原始块序号。
+    Block:
+      type: object
+      required: [type, source_location]
+      properties:
+        type:
+          type: string
+          enum: [paragraph, table, table_row, sheet, sheet_row, cell, pdf_page, text, image, attachment]
+        source_location:
+          oneOf:
+            - $ref: '#/components/schemas/Location'
+            - type: 'null'
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/Block'
+        text:
+          type: string
+        file_name:
+          type: string
+          description: 已知的附件或图片基本名。
+        attachment_id:
+          type: string
+          description: 本响应中用于关联附件标记和展开结果的标识。
+        alt_text:
+          type: string
+        hidden:
+          type: boolean
+          description: Excel 工作表或行是否隐藏。隐藏的工作表及行可通过 blocks 检查。
+        page_width:
+          type: number
+          exclusiveMinimum: 0
+          description: PDF 页块的可见宽度，单位为 pt。
+        page_height:
+          type: number
+          exclusiveMinimum: 0
+          description: PDF 页块的可见高度，单位为 pt。
+        row_span:
+          type: integer
+          minimum: 1
+        column_span:
+          type: integer
+          minimum: 1
+        merge_ranges:
+          type: array
+          items:
+            type: string
+        value:
+          type: [string, number, boolean, 'null']
+          description: Excel 单元格值。公式单元格使用缓存值，无缓存时为 null。
+        formula:
+          type: string
+    Attachment:
+      type: object
+      required: [id, source_location, status, blocks, warnings]
+      properties:
+        id:
+          type: string
+        file_name:
+          type: string
+        source_location:
+          description: 附件在宿主文档中的位置。
+          oneOf:
+            - $ref: '#/components/schemas/Location'
+            - type: 'null'
+        status:
+          type: string
+          enum: [parsed, metadata_only, skipped, failed]
+        doc:
+          $ref: '#/components/schemas/Document'
+        blocks:
+          type: array
+          description: 子文档的原始坐标在该子文档内解释。
+          items:
+            $ref: '#/components/schemas/Block'
+        warnings:
+          type: array
+          items:
+            $ref: '#/components/schemas/Warning'
+    Warning:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          examples: [PDF_PAGE_NO_TEXT, IMAGE_TEXT_NOT_EXTRACTED, ATTACHMENT_SKIPPED]
+        message:
+          type: string
+        source_location:
+          $ref: '#/components/schemas/Location'
+    ErrorResult:
+      type: object
+      required: [request_id, code, message, retryable]
+      properties:
+        request_id:
+          type: string
+        code:
+          type: string
+          example: PDF_NO_TEXT_LAYER
+        message:
+          type: string
+        retryable:
+          type: boolean
