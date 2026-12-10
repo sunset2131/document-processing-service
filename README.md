@@ -1,6 +1,6 @@
 # 通用文档处理服务
 
-供纳管平台及其他业务系统复用的同步 HTTP 服务。调用方上传单个文件，获取带原文位置的结构化 JSON、可选 Markdown 或 PDF 预览，并自行归档原件和结果。当前仓库包含 v1 设计和接口契约，服务代码待实现。
+供纳管平台及其他业务系统复用的同步 HTTP 服务。调用方上传单个文件，获取带原文位置的结构化 JSON、可选 Markdown 或 PDF 预览，并自行归档原件和结果。服务实现、v1 设计和接口契约均位于本仓库。
 
 | 输入 | `POST /v1/office/parse` | `POST /v1/office/preview.pdf` |
 | --- | --- | --- |
@@ -28,4 +28,4 @@ curl --fail-with-body -H "Authorization: Bearer $OFFICE_SERVICE_TOKEN" \
 | --- | --- |
 | [docs/superpowers/specs](docs/superpowers/specs/2026-12-10-document-processing-v1-design.md) | v1 设计、默认值和验收条件 |
 | [api](api/office-service.openapi.yaml) | OpenAPI 契约 |
-| `src/`、`tests/`、`deploy/` | 服务代码、测试和容器交付的预留目录 |
+| `src/`、`tests/`、[deploy](deploy/README.md) | 服务代码、测试和容器部署说明 |

@@ -1,0 +1,19 @@
+services:
+  document-service:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    init: true
+    cpus: 2
+    mem_limit: 2g
+    pids_limit: 128
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /work:rw,noexec,nosuid,nodev,mode=0700,uid=10001,gid=10001,size=512m
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m
+    environment:
+      DOCUMENT_CLIENT_TOKENS: "${DOCUMENT_CLIENT_TOKENS:?Configure caller tokens}"
+    ports:
+      - "127.0.0.1:${DOCUMENT_HOST_PORT:-8000}:8000"
