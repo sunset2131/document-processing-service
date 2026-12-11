@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import subprocess
 import tempfile
 import time
 from contextlib import suppress
@@ -16,7 +15,7 @@ from .admission import Admission, authenticate
 from .config import Settings
 from .errors import ServiceError
 from .ingest import FORMATS, extension, stage_upload
-from .jobs import job_environment, run_job
+from .jobs import run_job, run_process
 from .models import Job
 
 logger = logging.getLogger("document_service")
@@ -226,20 +225,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
 
     @app.get("/health/ready")
-    def ready():
+    async def ready():
         headers = {"Cache-Control": "no-store"}
         try:
-            subprocess.run(
-                [settings.soffice, "--version"],
-                cwd=settings.work_root,
-                env=job_environment(settings.work_root),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-                check=True,
-            )
-        except (OSError, subprocess.SubprocessError):
+            exit_code = await run_process((settings.soffice, "--version"), settings.work_root, 2)
+        except (OSError, TimeoutError):
+            exit_code = 1
+        if exit_code:
             return JSONResponse({"status": "unavailable", "code": "SERVICE_UNAVAILABLE"}, 503, headers)
         return JSONResponse({"status": "ok"}, headers=headers)
 

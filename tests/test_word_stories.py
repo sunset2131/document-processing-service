@@ -33,6 +33,12 @@ def saved(document):
     return data.getvalue()
 
 
+def wrap_in_content_control(element):
+    control = parse_xml(f"<w:sdt {nsdecls('w')}><w:sdtPr/><w:sdtContent/></w:sdt>")
+    element.getparent().replace(element, control)
+    control[-1].append(element)
+
+
 def descendants(block):
     yield block
     for child in block.get("children", []):
@@ -132,3 +138,36 @@ def test_word_header_only_is_readable(client):
     response = client.post("/v1/office/parse", files={"file": ("header.docx", saved(doc))})
     assert response.status_code == 200, response.text
     assert response.json()["doc"]["text"] == "只有页眉"
+
+
+def test_word_header_content_controls_keep_paragraphs_rows_and_positions(client):
+    doc = Document()
+    header = doc.sections[0].header
+    paragraph = header.paragraphs[0]
+    paragraph.add_run("前缀")
+    wrap_in_content_control(paragraph.add_run("行内控件")._r)
+    paragraph.add_run("后缀")
+    paragraph._p.append(
+        parse_xml(f'<w:fldSimple {nsdecls("w")} w:instr="PAGE"><w:r><w:t>7</w:t></w:r></w:fldSimple>')
+    )
+    wrap_in_content_control(header.add_paragraph("块级控件")._p)
+    table = header.add_table(2, 1, Inches(5))
+    table.cell(0, 0).text = "第一行"
+    table.cell(1, 0).text = "第二行"
+    wrapped_cell = table.cell(1, 0)._tc
+    wrap_in_content_control(table.rows[0]._tr)
+    wrap_in_content_control(wrapped_cell)
+
+    response = client.post("/v1/office/parse", files={"file": ("controls.docx", saved(doc))})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["doc"]["text"] == "前缀行内控件后缀7\n块级控件\n第一行\n第二行"
+    assert result["warnings"] == []
+    _, wrapped_paragraph, table_block = result["blocks"][-1]["children"]
+    assert wrapped_paragraph["source_location"]["block_index"] == 2
+    assert wrapped_paragraph["source_location"]["word_xml_path"] == [2, 2, 1]
+    first, second = table_block["children"]
+    assert first["source_location"]["word_table_path"] == [{"row_number": 1}]
+    assert second["source_location"]["word_table_path"] == [{"row_number": 2}]
+    assert first["source_location"]["word_xml_path"] == [3, 3, 2, 1]
+    assert second["children"][0]["source_location"]["word_xml_path"] == [3, 4, 1, 2, 1]

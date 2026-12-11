@@ -223,13 +223,28 @@ def anchor_label(item: EmbeddedAttachment) -> str:
     if "block_index" in pos:
         part = pos.get("word_part")
         story = f"Word {part['kind']} {part['section_number']} ({part['variant']})" if part else "Word"
-        table = "".join(
-            f" / {level.get('row_number', '')}:{level.get('column_number', '')}"
-            for level in pos.get("word_table_path", [])
-        )
-        boxes = "".join(f" / text box {step['textbox_index']}" for step in pos.get("word_textbox_path", []))
-        return f"{story} block {pos['block_index']}{boxes}{table}"
+        labels = [f"{story} block {pos['block_index']}"]
+        for step in pos.get("word_textbox_path", []):
+            labels.extend(word_table_labels(step.get("anchor_table_path", [])))
+            label = f"text box {step['textbox_index']}"
+            if "block_index" in step:
+                label += f" block {step['block_index']}"
+            labels.append(label)
+        labels.extend(word_table_labels(pos.get("word_table_path", [])))
+        if xml_path := pos.get("word_xml_path"):
+            labels.append("XML " + ".".join(map(str, xml_path)))
+        return " / ".join(labels)
     return "Unknown position"
+
+
+def word_table_labels(path: list[dict]) -> list[str]:
+    labels = []
+    for step in path:
+        label = f"{step.get('row_number', '')}:{step.get('column_number', '')}"
+        if "cell_block_index" in step:
+            label += f" block {step['cell_block_index']}"
+        labels.append(label)
+    return labels
 
 
 def appendices(

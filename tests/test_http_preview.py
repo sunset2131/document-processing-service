@@ -104,10 +104,17 @@ def test_converter_failure_is_retryable_service_error(
 
 def test_invalid_office_input_keeps_file_error_without_converter(tmp_path, word_file):
     broken = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(word_file)) as source, zipfile.ZipFile(broken, "w") as target:
+    missing_relationship = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(word_file)) as source,
+        zipfile.ZipFile(broken, "w") as target,
+        zipfile.ZipFile(missing_relationship, "w") as unrelated,
+    ):
         for name in source.namelist():
-            data = b"<document>" if name == "word/document.xml" else source.read(name)
-            target.writestr(name, data)
+            data = source.read(name)
+            target.writestr(name, b"<document>" if name == "word/document.xml" else data)
+            if name != "_rels/.rels":
+                unrelated.writestr(name, data)
     encrypted = bytearray(word_file)
     central_header = encrypted.index(b"PK\x01\x02")
     encrypted[central_header + 8] |= 1  # The ZIP entry declares encryption.
@@ -115,6 +122,7 @@ def test_invalid_office_input_keeps_file_error_without_converter(tmp_path, word_
     with TestClient(create_app(settings), headers={"Authorization": "Bearer test"}) as client:
         for payload, code in (
             (broken.getvalue(), "DOCUMENT_CORRUPT"),
+            (missing_relationship.getvalue(), "DOCUMENT_CORRUPT"),
             (bytes(encrypted), "DOCUMENT_ENCRYPTED"),
         ):
             response = client.post(PREVIEW, files={"file": ("document.docx", payload)})

@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -36,6 +37,33 @@ async def reap(process: asyncio.subprocess.Process) -> None:
     await process.wait()
 
 
+async def run_process(command: Sequence[str], workspace: Path, timeout: int) -> int:
+    started = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            *command,
+            start_new_session=True,
+            env=job_environment(workspace),
+            cwd=workspace,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    )
+    try:
+        async with asyncio.timeout(timeout):
+            process = await asyncio.shield(started)
+            return await process.wait()
+    finally:
+        if not started.cancelled():
+            process = await started
+            cleanup = asyncio.create_task(reap(process))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
+
+
 async def run_job(job: Job, workspace: Path, settings: Settings) -> JobResult:
     serialized = asdict(job)
     serialized["upload"]["path"] = str(job.upload.path)
@@ -50,35 +78,14 @@ async def run_job(job: Job, workspace: Path, settings: Settings) -> JobResult:
         ),
         encoding="utf-8",
     )
-    started = asyncio.create_task(
-        asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "document_service.worker",
-            str(workspace),
-            start_new_session=True,
-            env=job_environment(workspace),
-            cwd=workspace,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    )
     try:
-        async with asyncio.timeout(settings.limits.job_seconds):
-            process = await asyncio.shield(started)
-            await process.wait()
+        returncode = await run_process(
+            (sys.executable, "-m", "document_service.worker", str(workspace)),
+            workspace,
+            settings.limits.job_seconds,
+        )
     except TimeoutError as exc:
         raise ServiceError("DOCUMENT_PROCESSING_TIMEOUT") from exc
-    finally:
-        if not started.cancelled():
-            process = await started
-            cleanup = asyncio.create_task(reap(process))
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                await cleanup
-                raise
 
     status_path = workspace / "error.json"
     if status_path.exists():
@@ -87,6 +94,6 @@ async def run_job(job: Job, workspace: Path, settings: Settings) -> JobResult:
         raise ServiceError(code if code in ERRORS else "INTERNAL_ERROR", diagnostic=status.get("diagnostic"))
     is_json = job.operation == "parse"
     path = workspace / ("result.json" if is_json else "result.pdf")
-    if process.returncode or not path.is_file():
+    if returncode or not path.is_file():
         raise ServiceError("INTERNAL_ERROR")
     return JobResult(path, "application/json" if is_json else "application/pdf")

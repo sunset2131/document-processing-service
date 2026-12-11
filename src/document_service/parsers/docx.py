@@ -11,9 +11,13 @@ from ..errors import ServiceError
 from ..models import Block, Budget, EmbeddedAttachment, ParsedDocument, location, warning
 from ..office import OfficePackage, Relationship, local_name
 
-SUPPORTED = {"p", "tbl"}
+SUPPORTED = {"p", "tbl", "sdt"}
 MARKUP_COMPATIBILITY = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 TEXTBOX = qn("w:txbxContent")
+CONTENT_CONTROL = qn("w:sdt")
+CONTROL_CONTENT = qn("w:sdtContent")
+SIMPLE_FIELD = qn("w:fldSimple")
+INLINE_TEXT = {qn("w:r"), qn("w:hyperlink")}
 OBJECT_CONTAINERS = {"drawing", "pict", "object"}
 
 
@@ -103,10 +107,17 @@ class WordParser:
         return blocks
 
     def read_block(self, element, parent, position: dict, relations: dict[str, Relationship]) -> list[Block]:
+        position = xml_position(position, element, in_control=element.tag == CONTENT_CONTROL)
+        if element.tag == CONTENT_CONTROL:
+            return self.read_content_control(element, parent, position, relations)
         if local_name(element.tag) == "tbl":
             return [self.read_table(element, parent, position, relations)]
         paragraph = Paragraph(element, parent)
-        text = paragraph.text
+        text = (
+            "".join(inline_text(element))
+            if any(child.tag in {CONTENT_CONTROL, SIMPLE_FIELD} for child in element)
+            else paragraph.text
+        )
         block = {"type": "paragraph", "text": text, "source_location": position}
         self.add_paragraph_semantics(paragraph, block)
         if text.strip() and self.budget is not None:
@@ -114,6 +125,26 @@ class WordParser:
             self.text.append(text)
         extras = self.inline_objects(element, parent, position, relations)
         return [block, *extras]
+
+    def read_content_control(
+        self, element, parent, position: dict, relations: dict[str, Relationship]
+    ) -> list[Block]:
+        blocks = []
+        content = element.find(CONTROL_CONTENT)
+        if content is not None:
+            for child, _ in content_children(content):
+                name = local_name(child.tag)
+                if name in SUPPORTED:
+                    blocks.extend(self.read_block(child, parent, position, relations))
+                elif name not in {"bookmarkStart", "bookmarkEnd", "proofErr"}:
+                    self.warnings.append(
+                        warning(
+                            "WORD_BLOCK_SKIPPED",
+                            "A Word content control block was skipped.",
+                            xml_position(position, child),
+                        )
+                    )
+        return blocks
 
     def add_paragraph_semantics(self, paragraph: Paragraph, block: Block) -> None:
         props = paragraph._p.pPr
@@ -204,7 +235,7 @@ class WordParser:
             name = local_name(child.tag)
             if child.tag == TEXTBOX:
                 textbox_index += 1
-                source = dict(position)
+                source = dict(xml_position(position, child))
                 step = {"textbox_index": textbox_index}
                 if table_path := source.pop("word_table_path", None):
                     step["anchor_table_path"] = table_path
@@ -253,20 +284,28 @@ class WordParser:
     def read_table(self, element, parent, position: dict, relations: dict[str, Relationship]) -> Block:
         rows = []
         previous: dict[int, Block] = {}
-        for row_number, row in enumerate(element.findall(qn("w:tr")), 1):
+        direct_rows = (
+            (child, wrapped) for child, wrapped in content_children(element) if child.tag == qn("w:tr")
+        )
+        for row_number, (row, wrapped_row) in enumerate(direct_rows, 1):
             props = row.find(qn("w:trPr"))
             header = props.find(qn("w:tblHeader")) if props is not None else None
             column = 1 + (child_int(props, "gridBefore", 0) if props is not None else 0)
             row_path = position.get("word_table_path", []) + [{"row_number": row_number}]
+            row_position = xml_position(
+                {**position, "word_table_path": row_path}, row, in_control=wrapped_row
+            )
             row_block = {
                 "type": "table_row",
                 "children": [],
-                "source_location": {**position, "word_table_path": row_path},
+                "source_location": row_position,
             }
             if header is not None and header.get(qn("w:val"), "1") not in {"false", "off", "0"}:
                 row_block["is_header"] = True
             current = {}
-            for cell in row.findall(qn("w:tc")):
+            for cell, wrapped_cell in content_children(row):
+                if cell.tag != qn("w:tc"):
+                    continue
                 props = cell.find(qn("w:tcPr"))
                 span = max(1, child_int(props, "gridSpan", 1)) if props is not None else 1
                 merge = props.find(qn("w:vMerge")) if props is not None else None
@@ -282,18 +321,23 @@ class WordParser:
                     cell_path = position.get("word_table_path", []) + [
                         {"row_number": row_number, "column_number": column}
                     ]
+                    cell_position = xml_position(
+                        {**row_position, "word_table_path": cell_path}, cell, in_control=wrapped_cell
+                    )
                     cell_block = {
                         "type": "cell",
-                        "source_location": {**position, "word_table_path": cell_path},
+                        "source_location": cell_position,
                         "children": [],
                     }
                     if span > 1:
                         cell_block["column_span"] = span
                     owner = _Cell(cell, parent)
-                    children = [node for node in cell if local_name(node.tag) != "tcPr"]
+                    children = [
+                        node for node in cell if isinstance(node.tag, str) and node.tag != qn("w:tcPr")
+                    ]
                     for index, node in enumerate(children, 1):
                         path = cell_path[:-1] + [{**cell_path[-1], "cell_block_index": index}]
-                        source = {**position, "word_table_path": path}
+                        source = {**cell_position, "word_table_path": path}
                         kind = local_name(node.tag)
                         if kind in SUPPORTED:
                             cell_block["children"].extend(self.read_block(node, owner, source, relations))
@@ -310,8 +354,38 @@ class WordParser:
         return {"type": "table", "children": rows, "source_location": position}
 
 
-def inline_nodes(element, inside_object: bool = False):
+def content_children(element):
+    """Read the direct children, including those inside a content control."""
     for child in element:
+        if child.tag == CONTENT_CONTROL:
+            content = child.find(CONTROL_CONTENT)
+            if content is not None:
+                for nested, _ in content_children(content):
+                    yield nested, True
+        elif isinstance(child.tag, str):
+            yield child, False
+
+
+def xml_position(position: dict, element, *, in_control: bool = False) -> dict:
+    if not in_control and "word_xml_path" not in position:
+        return position
+    indices = []
+    for parent in element.iterancestors():
+        indices.append(parent.index(element) + 1)
+        element = parent
+    return {**position, "word_xml_path": indices[::-1]}
+
+
+def inline_text(element):
+    for child, _ in content_children(element):
+        if child.tag in INLINE_TEXT:
+            yield child.text
+        elif child.tag == SIMPLE_FIELD:
+            yield from inline_text(child)
+
+
+def inline_nodes(element, inside_object: bool = False):
+    for child, _ in content_children(element):
         if child.tag == MARKUP_COMPATIBILITY + "AlternateContent":
             branches = [
                 node
@@ -328,7 +402,7 @@ def inline_nodes(element, inside_object: bool = False):
                     (node for node in branches if node.find(f".//{TEXTBOX}") is not None), branches[0]
                 )
                 yield from inline_nodes(branch, inside_object)
-        elif isinstance(child.tag, str):
+        else:
             yield child, inside_object
             if child.tag != TEXTBOX:
                 yield from inline_nodes(child, inside_object or local_name(child.tag) in OBJECT_CONTAINERS)

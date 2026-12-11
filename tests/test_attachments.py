@@ -9,11 +9,37 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.annotations import Link
 from test_pdf_parse import source_pdf
 
+from document_service.attachments import anchor_label
+from document_service.models import EmbeddedAttachment, location
+
 REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 TYPES = "http://schemas.openxmlformats.org/package/2006/content-types"
 WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 OFFICE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 OLE = "urn:schemas-microsoft-com:office:office"
+
+
+def test_appendix_textbox_positions_identify_the_host_cell_and_block():
+    positions = [
+        location(
+            block_index=3,
+            word_textbox_path=[
+                {
+                    "textbox_index": 1,
+                    "block_index": 2,
+                    "anchor_table_path": [
+                        {"row_number": 1, "column_number": column, "cell_block_index": block}
+                    ],
+                }
+            ],
+        )
+        for column, block in ((1, 1), (2, 1), (1, 2))
+    ]
+    assert [anchor_label(EmbeddedAttachment("att", None, None, pos)) for pos in positions] == [
+        "Word block 3 / 1:1 block 1 / text box 1 block 2",
+        "Word block 3 / 1:2 block 1 / text box 1 block 2",
+        "Word block 3 / 1:1 block 2 / text box 1 block 2",
+    ]
 
 
 def embed(word, items):

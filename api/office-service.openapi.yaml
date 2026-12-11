@@ -329,6 +329,13 @@ components:
           description: 从包含段落到嵌套文本框的路径，按从外到内排列。
           items:
             $ref: '#/components/schemas/WordTextboxPosition'
+        word_xml_path:
+          type: array
+          minItems: 1
+          description: 经 Word 内容控件展开的块在所属 XML 部件中的绝对子节点路径。自根节点逐级编号，从 1 开始。
+          items:
+            type: integer
+            minimum: 1
         sheet_name:
           type: string
         row_number:

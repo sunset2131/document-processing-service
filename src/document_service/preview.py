@@ -85,6 +85,11 @@ def check_office_rasters(package: OfficePackage, budget: Budget) -> None:
 def stage_for_preview(package: OfficePackage, target: Path) -> None:
     """Keep displayed labels and internal objects while removing external package links."""
     with zipfile.ZipFile(package.path) as source, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as sink:
+        package_links = package.relationships(source, "")
+        if not any(
+            link.kind == "officeDocument" and link.target == package.main for link in package_links.values()
+        ):
+            raise ServiceError("DOCUMENT_CORRUPT")
         for item in source.infolist():
             if item.is_dir():
                 continue

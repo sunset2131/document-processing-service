@@ -304,3 +304,21 @@ def test_health_probes_check_converter_without_api_credentials(tmp_path):
             assert (
                 client.post(PARSE, headers=auth(caller), files={"file": ("ok.txt", b"ok")}).status_code == 200
             )
+
+
+def test_readiness_timeout_reaps_converter_process_group(tmp_path):
+    engine = tmp_path / "engine"
+    child_pid = tmp_path / "child-pid"
+    engine.write_text(f"""#!{sys.executable}
+import pathlib, subprocess, time
+child = subprocess.Popen(["sleep", "30"])
+pathlib.Path({str(child_pid)!r}).write_text(str(child.pid))
+time.sleep(30)
+""")
+    engine.chmod(0o700)
+    settings = Settings(tokens={"first": "test-first"}, work_root=tmp_path, soffice=str(engine))
+    with TestClient(create_app(settings)) as client:
+        response = client.get("/health/ready")
+        assert (response.status_code, response.json()["code"]) == (503, "SERVICE_UNAVAILABLE")
+        pid = int(child_pid.read_text())
+        wait_for(lambda: proc_is_finished(pid))
