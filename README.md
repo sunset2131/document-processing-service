@@ -16,6 +16,48 @@ Word 保留插入及移入的内容，跳过删除及移出的内容、整条删
 
 `GET /health/live` 检查进程，`GET /health/ready` 检查 LibreOffice 能否运行版本查询。探针无需 Bearer Token。转换进程异常或未生成可用 PDF 时返回 `503 CONVERSION_ENGINE_FAILED`，调用方可用 `X-Request-ID` 关联日志。
 
+## 容器拓扑与文档处理流程
+
+```mermaid
+---
+config:
+  flowchart:
+    subGraphTitleMargin:
+      top: 8
+      bottom: 20
+---
+flowchart TD
+    caller["纳管平台 / 工作流 / 其他调用方"]
+    host["宿主机端口 127.0.0.1:8000（默认）"]
+
+    subgraph container["文档处理服务容器"]
+        api["FastAPI / Uvicorn<br/>校验 Bearer Token 与请求名额"]
+        upload["流式接收一个文件<br/>检查上传大小和时限，暂存到 /work"]
+        worker["独立作业进程<br/>校验文件实际格式并按接口分流"]
+        parse["/v1/office/parse<br/>提取全文、结构和原文位置"]
+        office["DOCX 用 python-docx 读取 OOXML<br/>XLSX 用 openpyxl 和工作表 XML 提取表格"]
+        textfiles["PDF 用 pdfplumber 读取文字层<br/>TXT 解码后保留原始行号"]
+        json["结构化 JSON<br/>可选 Markdown 和第一层附件解析"]
+        preview["/v1/office/preview.pdf<br/>LibreOffice 转换 DOCX、XLSX"]
+        output["PDF<br/>pypdf 按需合并第一层附件附录"]
+        response["FastAPI 发送 HTTP 响应<br/>结束后清理临时文件并释放请求名额"]
+
+        api --> upload --> worker
+        worker --> parse
+        worker --> preview --> output --> response
+        parse --> office --> json
+        parse --> textfiles --> json
+        json --> response
+    end
+
+    caller -->|"单文件 multipart/form-data"| host
+    host --> api
+```
+
+图中是成功请求的处理路径。解析接口和预览接口都通过原来的 HTTP 请求返回结果。解析接口仅在设置 `includeMarkdown=true` 时从结构化结果生成 Markdown，设置 `parseAttachments=true` 时尝试解析 Office 的第一层嵌入附件。预览接口通过 `renderAttachments=true` 将可渲染的第一层附件加入 PDF 附录。
+
+宿主机端口默认仅绑定回环地址。跨机部署可由宿主机的 HTTPS 反向代理转发到该端口。调用方按需保存原件和返回结果。[部署说明](deploy/README.md)
+
 ## 用 Docker Compose 启动
 
 在装有 Docker Compose 和 OpenSSL 的 Linux 或 WSL 中，从仓库根目录执行。下面为纳管平台和工作流系统各生成一个 Token。
