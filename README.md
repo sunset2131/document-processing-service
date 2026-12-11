@@ -16,6 +16,29 @@ Word 保留插入及移入的内容，跳过删除及移出的内容、整条删
 
 `GET /health/live` 检查进程，`GET /health/ready` 检查 LibreOffice 能否运行版本查询。探针无需 Bearer Token。转换进程异常或未生成可用 PDF 时返回 `503 CONVERSION_ENGINE_FAILED`，调用方可用 `X-Request-ID` 关联日志。
 
+## 用 Docker Compose 启动
+
+在装有 Docker Compose 和 OpenSSL 的 Linux 或 WSL 中，从仓库根目录执行。下面为纳管平台和工作流系统各生成一个 Token。
+
+```bash
+PLATFORM_TOKEN="$(openssl rand -hex 32)"
+WORKFLOW_TOKEN="$(openssl rand -hex 32)"
+export DOCUMENT_CLIENT_TOKENS="{\"platform\":\"$PLATFORM_TOKEN\",\"workflow\":\"$WORKFLOW_TOKEN\"}"
+export OFFICE_SERVICE_URL="http://127.0.0.1:${DOCUMENT_HOST_PORT:-8000}"
+export OFFICE_SERVICE_TOKEN="$PLATFORM_TOKEN"
+
+docker compose -f deploy/compose.yaml up --build -d
+docker compose -f deploy/compose.yaml ps
+```
+
+等容器显示 `healthy` 后，执行 `curl -fsS "$OFFICE_SERVICE_URL/health/ready"`。返回 `{"status":"ok"}` 表示服务已就绪。
+
+`DOCUMENT_CLIENT_TOKENS` 的键是调用方名称，值是对应的独立 Token。每次请求在 `Authorization: Bearer <token>` 中发送自己的 Token。纳管平台的 `DOCUMENT_SERVICE_TOKEN` 填 `PLATFORM_TOKEN` 的值，工作流系统使用 `WORKFLOW_TOKEN` 的值。只有一个调用方时，JSON 中保留一项即可。
+
+通过部署环境保存实际 Token。新增或轮换时，更新 JSON 并保留仍在使用的条目，再执行 `docker compose -f deploy/compose.yaml up -d` 加载配置。端口默认是 `8000`，可在启动前通过 `DOCUMENT_HOST_PORT` 修改。[容器部署说明](deploy/README.md)
+
+## 调用示例
+
 ```bash
 curl --fail-with-body -H "Authorization: Bearer $OFFICE_SERVICE_TOKEN" \
   -F 'file=@清单.xlsx' \
