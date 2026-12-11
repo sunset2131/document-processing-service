@@ -1,3 +1,4 @@
+import io
 import re
 from collections.abc import Iterable, Iterator
 
@@ -91,6 +92,10 @@ def word_lines(blocks: list[Block]) -> Iterator[str]:
             if previous_list:
                 yield ""
             yield from word_rows(block)
+        elif kind in {"word_header", "word_footer", "word_textbox"}:
+            if previous_list:
+                yield ""
+            yield from word_lines(block["children"])
         elif kind in {"image", "attachment"}:
             if previous_list:
                 yield ""
@@ -187,10 +192,14 @@ def pdf_lines(blocks: list[Block]) -> Iterator[str]:
 
 
 def render_markdown(document: ParsedDocument, kind: str, budget: Budget) -> str:
-    serialize = {"docx": word_lines, "xlsx": sheet_lines, "pdf": pdf_lines}[kind]
+    if kind == "txt":
+        segments = (escape(line.removesuffix("\n")) for line in io.StringIO(document.text))
+    else:
+        serialize = {"docx": word_lines, "xlsx": sheet_lines, "pdf": pdf_lines}[kind]
+        segments = serialize(document.blocks)
     size = 0
     lines = []
-    for line in serialize(document.blocks):
+    for line in segments:
         size += len(line.encode("utf-8")) + bool(lines)
         if size > budget.limits.json_bytes:
             raise ServiceError("RESULT_LIMIT_EXCEEDED")

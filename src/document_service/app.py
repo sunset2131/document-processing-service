@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import subprocess
 import tempfile
 import time
 from contextlib import suppress
@@ -14,8 +15,8 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from .admission import Admission, authenticate
 from .config import Settings
 from .errors import ServiceError
-from .ingest import extension, stage_upload
-from .jobs import run_job
+from .ingest import FORMATS, extension, stage_upload
+from .jobs import job_environment, run_job
 from .models import Job
 
 logger = logging.getLogger("document_service")
@@ -41,11 +42,12 @@ async def until_disconnect(operation, disconnect: asyncio.Task):
 
 
 class ResultResponse(FileResponse):
-    def __init__(self, path, *, disconnect, cleanup, log_result, **kwargs):
+    def __init__(self, path, *, disconnect, cleanup, log_result, send_seconds, **kwargs):
         super().__init__(path, **kwargs)
         self.disconnect = disconnect
         self.cleanup = cleanup
         self.log_result = log_result
+        self.send_seconds = send_seconds
         if "accept-ranges" in self.headers:
             del self.headers["accept-ranges"]
 
@@ -64,10 +66,15 @@ class ResultResponse(FileResponse):
             await send(message)
 
         try:
-            await until_disconnect(
-                super().__call__({**scope, "headers": headers}, receive, send_result), self.disconnect
-            )
+            async with asyncio.timeout(self.send_seconds):
+                await until_disconnect(
+                    super().__call__({**scope, "headers": headers}, receive, send_result), self.disconnect
+                )
             status = "ok"
+        except TimeoutError:
+            # The response may have started. Let the HTTP server close the incomplete response.
+            status = "RESPONSE_TIMEOUT"
+            raise
         except ClientDisconnect:
             # Uvicorn also wakes the monitor when the full response has been sent.
             status = "ok" if response_sent else "CLIENT_DISCONNECTED"
@@ -137,7 +144,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request_id,
                 caller,
                 operation,
-                kind if kind in {"docx", "xlsx", "pdf"} else "-",
+                kind if kind in FORMATS else "-",
                 size,
                 upload_ms,
                 queue_ms,
@@ -180,6 +187,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 disconnect=disconnect,
                 cleanup=cleanup,
                 log_result=log_result,
+                send_seconds=settings.limits.send_seconds,
             )
             handed_off = True
             return response
@@ -190,6 +198,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not isinstance(exc, ServiceError):
                 logger.error("request_id=%s unexpected_error_type=%s", request_id, type(exc).__name__)
                 exc = ServiceError("INTERNAL_ERROR")
+            if exc.diagnostic:
+                logger.warning("request_id=%s code=%s conversion %s", request_id, exc.code, exc.diagnostic)
             if exc.detail.status == 401:
                 headers["WWW-Authenticate"] = "Bearer"
             if exc.detail.status == 408:
@@ -210,6 +220,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if disconnect is not None:
                     disconnect.cancel()
                 cleanup()
+
+    @app.get("/health/live")
+    async def live():
+        return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/health/ready")
+    def ready():
+        headers = {"Cache-Control": "no-store"}
+        try:
+            subprocess.run(
+                [settings.soffice, "--version"],
+                cwd=settings.work_root,
+                env=job_environment(settings.work_root),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return JSONResponse({"status": "unavailable", "code": "SERVICE_UNAVAILABLE"}, 503, headers)
+        return JSONResponse({"status": "ok"}, headers=headers)
 
     @app.post("/v1/office/parse")
     async def parse_document(request: Request):

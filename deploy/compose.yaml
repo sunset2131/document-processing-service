@@ -1,5 +1,6 @@
 services:
   document-service:
+    image: "${DOCUMENT_SERVICE_IMAGE:-document-processing-service:local}"
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -15,5 +16,13 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m
     environment:
       DOCUMENT_CLIENT_TOKENS: "${DOCUMENT_CLIENT_TOKENS:?Configure caller tokens}"
+      DOCUMENT_UPLOAD_BYTES: "${DOCUMENT_UPLOAD_BYTES:-26214400}"
+      DOCUMENT_PAGES: "${DOCUMENT_PAGES:-200}"
     ports:
       - "127.0.0.1:${DOCUMENT_HOST_PORT:-8000}:8000"
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=3).close()"]
+      interval: 30s
+      timeout: 4s
+      retries: 3
+      start_period: 5s

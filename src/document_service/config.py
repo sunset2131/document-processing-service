@@ -23,6 +23,7 @@ class Limits:
     wait_seconds: int = 5
     job_seconds: int = 60
     requests: int = 3
+    send_seconds: int = 30
 
     @classmethod
     def from_env(cls) -> "Limits":

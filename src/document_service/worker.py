@@ -7,14 +7,15 @@ from pypdf import PdfWriter
 from .attachments import append_index, appendices, parse_attachments
 from .config import Limits
 from .errors import ServiceError
-from .ingest import extension
+from .ingest import FORMATS, extension
 from .markdown import render_markdown
 from .models import Budget, Job, ParsedDocument, Upload
 from .office import OfficePackage, detect_hint, inspect_office
 from .parsers.docx import parse_docx
 from .parsers.pdf import parse_pdf
+from .parsers.txt import parse_txt
 from .parsers.xlsx import find_xlsx_attachments, parse_xlsx, scan_sheets
-from .preview import append_pages, open_pdf, render_office, write_pdf
+from .preview import append_office_pages, write_pdf
 from .sandbox import restrict_network
 
 
@@ -32,13 +33,15 @@ def write_json(path: Path, value: dict, maximum: int) -> None:
 
 def execute(job: Job, workspace: Path, budget: Budget, soffice: str, index_font: str) -> None:
     kind = extension(job.upload.name)
-    supported = {"docx", "xlsx", "pdf"} if job.operation == "parse" else {"docx", "xlsx"}
+    supported = FORMATS if job.operation == "parse" else {"docx", "xlsx"}
     if kind not in supported:
         raise ServiceError("UNSUPPORTED_FORMAT")
 
     def parse_document(file_format: str, path: Path, package: OfficePackage | None) -> ParsedDocument:
         if file_format == "pdf":
             return parse_pdf(path, budget)
+        if file_format == "txt":
+            return parse_txt(path, budget)
         if file_format == "docx":
             return parse_docx(package, budget)
         return parse_xlsx(package, budget)
@@ -53,22 +56,20 @@ def execute(job: Job, workspace: Path, budget: Budget, soffice: str, index_font:
     if kind == "pdf":
         if detect_hint(job.upload.path) != "pdf":
             raise ServiceError("UNSUPPORTED_FORMAT")
-    else:
+    elif kind != "txt":
         package = inspect_office(job.upload.path, budget, kind)
 
     if job.operation == "preview":
         sheets = scan_sheets(package, budget) if kind == "xlsx" else {}
-        path = render_office(package, workspace / "main", budget, soffice)
         output = PdfWriter()
-        with open_pdf(path) as reader:
-            append_pages(output, reader, budget.limits.pages)
+        main_size = append_office_pages(output, package, workspace / "main", budget, soffice)
         if job.attachments:
             items = (
                 parse_docx(package, None, require_content=False).embedded
                 if kind == "docx"
                 else find_xlsx_attachments(sheets)
             )
-            entries = appendices(package, items, workspace, budget, soffice, path.stat().st_size)
+            entries = appendices(package, items, workspace, budget, soffice, main_size)
             append_index(output, entries, index_font, workspace, budget)
         write_pdf(output, workspace / "result.pdf", budget)
         return
@@ -105,7 +106,9 @@ def main(workspace: Path) -> None:
             manifest["index_font"],
         )
     except ServiceError as exc:
-        (workspace / "error").write_text(exc.code, encoding="ascii")
+        (workspace / "error.json").write_text(
+            json.dumps({"code": exc.code, "diagnostic": exc.diagnostic}), encoding="utf-8"
+        )
 
 
 if __name__ == "__main__":

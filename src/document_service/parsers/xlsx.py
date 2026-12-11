@@ -13,7 +13,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 
 from ..errors import ServiceError
 from ..ingest import xml_parse
-from ..models import Block, Budget, EmbeddedAttachment, ParsedDocument, location
+from ..models import Block, Budget, EmbeddedAttachment, ParsedDocument, location, warning
 from ..office import OfficePackage, local_name
 
 R_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
@@ -22,7 +22,7 @@ R_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 @dataclass
 class SheetData:
     formula_cache: dict[str, tuple[str, str]] = field(default_factory=dict)
-    objects: list[tuple[str, dict]] = field(default_factory=list)
+    objects: list[tuple[str | None, dict]] = field(default_factory=list)
 
 
 def scan_sheets(package: OfficePackage, budget: Budget) -> dict[str, SheetData]:
@@ -52,32 +52,43 @@ def read_sheets(package: OfficePackage, budget: Budget) -> dict[str, SheetData]:
 def scan_sheet(package: OfficePackage, archive, part: str, budget: Budget) -> SheetData:
     data = SheetData()
     links = package.relationships(archive, part)
+    stack = []
     with archive.open(part) as stream:
-        for _, element in XML.iterparse(stream, events=("end",), forbid_dtd=True):
+        for event, element in XML.iterparse(stream, events=("start", "end"), forbid_dtd=True):
+            if event == "start":
+                stack.append(element)
+                continue
             name = local_name(element.tag)
-            if name == "c":
-                budget.add("cells", 1, budget.limits.cells)
-                raw = element.findtext("{*}v")
-                if raw not in (None, "") and element.find("{*}f") is not None:
-                    data.formula_cache[element.get("r", "")] = (element.get("t", "n"), raw)
-                element.clear()
+            if name == "row" and len(stack) == 3 and local_name(stack[-2].tag) == "sheetData":
+                for cell in element.iterfind("{*}c"):
+                    budget.add("cells", 1, budget.limits.cells)
+                    raw = cell.findtext("{*}v")
+                    if raw not in (None, "") and cell.find("{*}f") is not None:
+                        data.formula_cache[cell.get("r", "")] = (cell.get("t", "n"), raw)
+                # A drawing anchor has its own <row>. Keep it intact until the OLE object closes.
+                stack[-2].remove(element)
             elif name == "mergeCell":
                 x0, y0, x1, y1 = range_boundaries(element.get("ref", ""))
                 # openpyxl materializes the merged rectangle even if the XML only stores its anchor.
                 budget.add("cells", (x1 - x0 + 1) * (y1 - y0 + 1) - 1, budget.limits.cells)
             elif name == "oleObject":
                 rel = links.get(element.get(R_ID, ""))
-                position = {}
-                anchor = element.find(".//{*}anchor/{*}from")
-                if anchor is not None:
-                    row = int(anchor.findtext("{*}row", "-1")) + 1
-                    col = int(anchor.findtext("{*}col", "-1")) + 1
-                    if 0 < row <= 1_048_576 and 0 < col <= 16_384:
-                        position = {"row_number": row, "cell_address": f"{get_column_letter(col)}{row}"}
-                data.objects.append((rel.target if rel else None, position))
-            elif name == "row":
-                element.clear()
+                data.objects.append((rel.target if rel else None, ole_anchor(element)))
+            stack.pop()
     return data
+
+
+def ole_anchor(element) -> dict:
+    anchor = element.find(".//{*}anchor/{*}from")
+    if anchor is not None:
+        try:
+            row = int(anchor.findtext("{*}row", "-1")) + 1
+            col = int(anchor.findtext("{*}col", "-1")) + 1
+        except ValueError:
+            return {}
+        if 0 < row <= 1_048_576 and 0 < col <= 16_384:
+            return {"row_number": row, "cell_address": f"{get_column_letter(col)}{row}"}
+    return {}
 
 
 def frontend_value(value):
@@ -135,6 +146,7 @@ def read_workbook(workbook, scans: dict[str, SheetData], budget: Budget) -> Pars
     blocks = []
     body = []
     embedded = []
+    warnings = []
     for sheet in workbook.worksheets:
         position = location(sheet_name=sheet.title)
         data = scans.get(sheet.title, SheetData())
@@ -173,6 +185,14 @@ def read_workbook(workbook, scans: dict[str, SheetData], budget: Budget) -> Pars
         children = list(rows.values())
         for item in sheet_attachments(sheet.title, data, len(embedded)):
             embedded.append(item)
+            if "cell_address" not in item.position:
+                warnings.append(
+                    warning(
+                        "XLSX_ATTACHMENT_POSITION_UNAVAILABLE",
+                        "An attachment has no usable cell anchor.",
+                        position,
+                    )
+                )
             marker = {
                 "type": "attachment",
                 "source_location": item.position,
@@ -190,7 +210,7 @@ def read_workbook(workbook, scans: dict[str, SheetData], budget: Budget) -> Pars
                 "children": children,
             }
         )
-    return ParsedDocument(blocks, "\n".join(body), embedded=embedded)
+    return ParsedDocument(blocks, "\n".join(body), warnings, embedded)
 
 
 def sheet_attachments(sheet_name: str, data: SheetData, offset: int) -> list[EmbeddedAttachment]:

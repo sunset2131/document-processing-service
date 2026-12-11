@@ -14,7 +14,7 @@ from .models import Upload
 
 MULTIPART_OVERHEAD = 64 * 1024
 PART_HEADER_LIMIT = 16 * 1024
-FORMATS = {"docx", "xlsx", "pdf"}
+FORMATS = {"docx", "xlsx", "pdf", "txt"}
 OLE_SIGNATURE = bytes.fromhex("D0 CF 11 E0 A1 B1 1A E1")
 
 

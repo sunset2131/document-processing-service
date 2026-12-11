@@ -1,16 +1,43 @@
 openapi: 3.1.0
 info:
   title: 通用文档处理服务
-  version: 1.0.0
+  version: 1.1.0
   description: 单文件同步解析与 PDF 预览。每个调用系统使用独立凭证。
 security:
   - bearerAuth: []
 paths:
+  /health/live:
+    get:
+      operationId: getLiveness
+      summary: 检查 HTTP 进程是否响应
+      security: []
+      responses:
+        '200':
+          $ref: '#/components/responses/Healthy'
+  /health/ready:
+    get:
+      operationId: getReadiness
+      summary: 检查 LibreOffice 转换依赖是否可启动
+      description: 运行短时版本查询。探针独立于文件请求配额，实际转换由冒烟测试验证。
+      security: []
+      responses:
+        '200':
+          $ref: '#/components/responses/Healthy'
+        '503':
+          description: 无法运行 LibreOffice 版本查询。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, code]
+                properties:
+                  status: {const: unavailable}
+                  code: {const: SERVICE_UNAVAILABLE}
   /v1/office/parse:
     post:
       operationId: parseDocument
       summary: 提取全文、原文位置和可选 Markdown
-      description: 支持 DOCX、XLSX，以及带可提取文字的 PDF。
+      description: 支持 DOCX、XLSX、带可提取文字的 PDF 和 TXT。
       parameters:
         - in: query
           name: includeMarkdown
@@ -22,7 +49,7 @@ paths:
             default: false
         - in: query
           name: parseAttachments
-          description: 提取 DOCX 或 XLSX 中支持的第一层嵌入附件。PDF 输入忽略此参数。
+          description: 提取 DOCX 或 XLSX 中支持的第一层嵌入附件。PDF 和 TXT 输入忽略此参数。
           schema:
             type: boolean
             default: false
@@ -172,6 +199,15 @@ components:
       schema:
         type: string
   responses:
+    Healthy:
+      description: 探针通过。
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status]
+            properties:
+              status: {const: ok}
     BadRequest:
       description: 缺少文件、收到多个文件或参数无效。INVALID_REQUEST。
       headers: &errorHeaders
@@ -205,9 +241,9 @@ components:
       content: *errorContent
     Unprocessable:
       description: >
-        文件无法处理。错误码包括 DOCUMENT_ENCRYPTED、DOCUMENT_CORRUPT、
-        DOCUMENT_NO_USABLE_CONTENT、PDF_NO_TEXT_LAYER、DOCUMENT_CONVERSION_FAILED
-        和 RESULT_LIMIT_EXCEEDED。启用 Markdown 时，其 UTF-8 JSON 序列化字节计入整个响应上限。
+        文件无法处理。错误码包括 DOCUMENT_ENCRYPTED、DOCUMENT_CORRUPT、DOCUMENT_NO_USABLE_CONTENT、
+        PDF_NO_TEXT_LAYER、DOCUMENT_CONVERSION_FAILED、DOCUMENT_TEXT_ENCODING_UNSUPPORTED 和 RESULT_LIMIT_EXCEEDED。
+        启用 Markdown 时，其 UTF-8 JSON 序列化字节计入整个响应上限。
       headers: *errorHeaders
       content: *errorContent
     CallerBusy:
@@ -219,7 +255,9 @@ components:
       headers: *errorHeaders
       content: *errorContent
     ServiceUnavailable:
-      description: 全局繁忙、排队超时或依赖不可用。SERVICE_BUSY 或 SERVICE_UNAVAILABLE。
+      description: >-
+        SERVICE_BUSY 表示容量不足或排队超时，SERVICE_UNAVAILABLE 表示转换依赖不可用，
+        CONVERSION_ENGINE_FAILED 表示转换异常退出或生成的 PDF 无法使用。
       headers: *errorHeaders
       content: *errorContent
     ProcessingTimeout:
@@ -257,10 +295,13 @@ components:
           description: 文件基本名。
         format:
           type: string
-          enum: [docx, xlsx, pdf]
+          enum: [docx, xlsx, pdf, txt]
         text:
           type: string
-          description: 本文件提取的全文。XLSX 只汇总可见工作表和可见行。仅有图片等可用结构块时为空字符串。
+          description: >-
+            本文件提取的全文。XLSX 只汇总可见工作表和可见行。Word 先输出正文，保留段后文本框内容，
+            再按节与引用顺序输出不同的页眉及页脚部件。TXT 支持 UTF-8、GB18030 及带 BOM 的 UTF-8、UTF-16、UTF-32，
+            换行统一为 LF。仅有图片等可用结构块时为空字符串。
         markdown:
           type: string
           description: >
@@ -275,12 +316,19 @@ components:
         block_index:
           type: integer
           minimum: 1
-          description: Word 原始正文块序号。
+          description: Word 正文或 word_part 指定部件内的原始顶层块序号。
+        word_part:
+          $ref: '#/components/schemas/WordPart'
         word_table_path:
           type: array
-          description: Word 表格中的位置。嵌套时按从外到内排列。
+          description: 所在 Word 正文、页眉页脚或最内层文本框的表格路径。嵌套时按从外到内排列。
           items:
             $ref: '#/components/schemas/WordTablePosition'
+        word_textbox_path:
+          type: array
+          description: 从包含段落到嵌套文本框的路径，按从外到内排列。
+          items:
+            $ref: '#/components/schemas/WordTextboxPosition'
         sheet_name:
           type: string
         row_number:
@@ -290,6 +338,10 @@ components:
         cell_address:
           type: string
           description: Excel 单元格 A1 地址。
+        line_number:
+          type: integer
+          minimum: 1
+          description: TXT 原始行号。空行参与计数。
         page_number:
           type: integer
           minimum: 1
@@ -301,6 +353,40 @@ components:
           items:
             type: number
           description: PDF 页坐标 [x0, top, x1, bottom]，以应用页面旋转后的可见裁剪区左上角为原点，单位为 pt。
+    WordPart:
+      type: object
+      required: [kind, path, section_number, variant]
+      description: Word 页眉或页脚部件的位置。被多处引用的同一个部件以首次引用定位。
+      properties:
+        kind:
+          type: string
+          enum: [header, footer]
+        path:
+          type: string
+          description: DOCX 包内的部件路径。
+        section_number:
+          type: integer
+          minimum: 1
+        variant:
+          type: string
+          enum: [default, first, even]
+    WordTextboxPosition:
+      type: object
+      required: [textbox_index]
+      properties:
+        textbox_index:
+          type: integer
+          minimum: 1
+          description: 宿主段落中的文本框序号。
+        block_index:
+          type: integer
+          minimum: 1
+          description: 文本框内的原始块序号。定位文本框本身时省略。
+        anchor_table_path:
+          type: array
+          description: 宿主段落在所属范围内的表格路径。
+          items:
+            $ref: '#/components/schemas/WordTablePosition'
     WordTablePosition:
       type: object
       minProperties: 1
@@ -321,7 +407,7 @@ components:
       properties:
         type:
           type: string
-          enum: [paragraph, table, table_row, sheet, sheet_row, cell, pdf_page, text, image, attachment]
+          enum: [paragraph, table, table_row, sheet, sheet_row, cell, pdf_page, text, image, attachment, word_header, word_footer, word_textbox]
         source_location:
           oneOf:
             - $ref: '#/components/schemas/Location'
@@ -419,7 +505,7 @@ components:
       properties:
         code:
           type: string
-          examples: [PDF_PAGE_NO_TEXT, IMAGE_TEXT_NOT_EXTRACTED, ATTACHMENT_SKIPPED]
+          examples: [PDF_PAGE_NO_TEXT, IMAGE_TEXT_NOT_EXTRACTED, XLSX_ATTACHMENT_POSITION_UNAVAILABLE]
         message:
           type: string
         source_location:

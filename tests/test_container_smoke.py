@@ -28,6 +28,9 @@ def running_service():
 
 def test_container_routes_with_attachments(running_service, word_file):
     client = running_service
+    for endpoint in ("/health/live", "/health/ready"):
+        check = client.get(endpoint, headers={"Authorization": ""})
+        assert check.status_code == 200 and check.json() == {"status": "ok"}
     nested_word = embed(word_file, [("deeper.pdf", source_pdf())])
     png = io.BytesIO()
     Image.new("RGB", (120, 90), (20, 120, 200)).save(png, format="PNG")

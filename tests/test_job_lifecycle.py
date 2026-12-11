@@ -9,9 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from document_service.app import create_app
-from document_service.config import Settings
+from document_service.config import Limits, Settings
 
 PARSE = "/v1/office/parse"
 PREVIEW = "/v1/office/preview.pdf"
@@ -205,7 +206,13 @@ def test_response_completion_is_logged_as_success(tmp_path):
         import document_service.app as service
 
         disconnect = asyncio.create_task(service.wait_disconnect(receive))
-        response = ResultResponse(path, disconnect=disconnect, cleanup=lambda: None, log_result=result.append)
+        response = ResultResponse(
+            path,
+            disconnect=disconnect,
+            cleanup=lambda: None,
+            log_result=result.append,
+            send_seconds=1,
+        )
 
         async def send(message):
             if message["type"] == "http.response.body" and not message["more_body"]:
@@ -217,3 +224,83 @@ def test_response_completion_is_logged_as_success(tmp_path):
         assert result == ["ok"]
 
     asyncio.run(send_file())
+
+
+def test_response_send_deadline_releases_slot_and_workspace(tmp_path, monkeypatch, caplog):
+    from document_service.app import ResultResponse
+
+    monkeypatch.setattr(ResultResponse, "chunk_size", 32)
+    settings = Settings(tokens={"first": "test-first"}, work_root=tmp_path, limits=Limits(send_seconds=1))
+    app = create_app(settings)
+
+    async def slow_response():
+        arguments = {"headers": auth("first"), "files": {"file": ("sample.txt", b"hello\n" * 20)}}
+        request = httpx.Request("POST", f"http://local{PARSE}", **arguments)
+        payload = request.read()
+        complete = False
+        chunks = []
+
+        async def receive():
+            nonlocal complete
+            if complete:
+                await asyncio.Future()
+            complete = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                await asyncio.sleep(0.4)
+                chunks.append(message["more_body"])
+
+        with caplog.at_level("INFO", logger="document_service"), pytest.raises(TimeoutError):
+            await app(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": PARSE,
+                    "headers": [(name.lower(), value) for name, value in request.headers.raw],
+                    "query_string": b"",
+                    "scheme": "http",
+                    "http_version": "1.1",
+                },
+                receive,
+                send,
+            )
+        assert chunks and all(chunks)
+        assert "result=RESPONSE_TIMEOUT" in caplog.text
+        assert not list(tmp_path.iterdir())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://local"
+        ) as client:
+            assert (await client.post(PARSE, **arguments)).status_code == 200
+
+    asyncio.run(slow_response())
+
+
+def test_health_probes_check_converter_without_api_credentials(tmp_path):
+    engine = tmp_path / "engine"
+    engine.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.exit(0 if sys.argv[1:] == ['--version'] else 5)\n"
+    )
+    engine.chmod(0o700)
+    settings = Settings(
+        tokens={"first": "test-first", "second": "test-second"}, work_root=tmp_path, soffice=str(engine)
+    )
+    with TestClient(create_app(settings)) as client:
+        for endpoint in ("/health/live", "/health/ready"):
+            response = client.get(endpoint)
+            assert (response.status_code, response.json()) == (200, {"status": "ok"})
+        engine.unlink()
+        assert client.get("/health/live").status_code == 200
+        response = client.get("/health/ready")
+        assert (response.status_code, response.json()) == (
+            503,
+            {
+                "status": "unavailable",
+                "code": "SERVICE_UNAVAILABLE",
+            },
+        )
+        for caller in ("first", "second"):
+            assert (
+                client.post(PARSE, headers=auth(caller), files={"file": ("ok.txt", b"ok")}).status_code == 200
+            )

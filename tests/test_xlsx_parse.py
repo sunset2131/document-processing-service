@@ -1,5 +1,7 @@
 import io
+import zipfile
 
+import pytest
 from openpyxl import Workbook
 
 
@@ -36,8 +38,6 @@ def test_preserves_excel_coordinates(client):
 
 
 def test_parser_stops_before_building_oversize_text(tmp_path):
-    import pytest
-
     from document_service.config import Limits
     from document_service.errors import ServiceError
     from document_service.models import Budget
@@ -55,3 +55,44 @@ def test_parser_stops_before_building_oversize_text(tmp_path):
         parse_xlsx(package, budget)
     assert caught.value.code == "RESULT_LIMIT_EXCEEDED"
     assert budget.text_bytes == 240
+
+
+@pytest.mark.parametrize("second_row", ["67", "", "not-a-row"])
+def test_preserves_ole_anchors_and_warns_for_missing_position(client, second_row):
+    book = Workbook()
+    for number in range(1, 69):
+        book.active.append([f"记录 {number}"])
+    raw = io.BytesIO()
+    book.save(raw)
+    package = io.BytesIO()
+    objects = (
+        '<oleObjects xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing">'
+        '<oleObject shapeId="1"><objectPr><anchor><from>'
+        "<xdr:col>1</xdr:col><xdr:row>6</xdr:row></from></anchor></objectPr></oleObject>"
+        '<oleObject shapeId="2"><objectPr><anchor><from>'
+        f"<xdr:col>2</xdr:col><xdr:row>{second_row}</xdr:row></from></anchor></objectPr></oleObject>"
+        "</oleObjects>"
+    ).encode()
+    with zipfile.ZipFile(raw) as source, zipfile.ZipFile(package, "w") as output:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                data = data.replace(b"</worksheet>", objects + b"</worksheet>")
+            output.writestr(name, data)
+
+    response = client.post("/v1/office/parse", files={"file": ("ole.xlsx", package.getvalue())})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    children = result["blocks"][0]["children"]
+    assert [row["source_location"]["row_number"] for row in children if row["type"] == "sheet_row"] == list(
+        range(1, 69)
+    )
+    first, second = [item for item in children if item["type"] == "attachment"]
+    assert first["source_location"]["cell_address"] == "B7"
+    if second_row == "67":
+        assert second["source_location"]["cell_address"] == "C68"
+        assert result["warnings"] == []
+    else:
+        assert "cell_address" not in second["source_location"]
+        assert result["warnings"][0]["code"] == "XLSX_ATTACHMENT_POSITION_UNAVAILABLE"
+        assert result["warnings"][0]["source_location"] == second["source_location"]

@@ -20,9 +20,15 @@ from .ingest import basename
 from .models import Budget, EmbeddedAttachment, ParsedDocument, warning
 from .office import OfficePackage, detect_hint, inspect_office
 from .parsers.xlsx import scan_sheets
-from .preview import append_pages, open_pdf, render_office, write_pdf
+from .preview import append_office_pages, append_pages, open_pdf, write_pdf
 
-FATAL = {"INPUT_LIMIT_EXCEEDED", "RESULT_LIMIT_EXCEEDED", "INTERNAL_ERROR"}
+FATAL = {
+    "INPUT_LIMIT_EXCEEDED",
+    "RESULT_LIMIT_EXCEEDED",
+    "INTERNAL_ERROR",
+    "SERVICE_UNAVAILABLE",
+    "CONVERSION_ENGINE_FAILED",
+}
 BODY_LINES_PER_PAGE = 20
 
 
@@ -215,11 +221,14 @@ def anchor_label(item: EmbeddedAttachment) -> str:
     if "sheet_name" in pos:
         return f"{pos['sheet_name']} {pos.get('cell_address', '')}".strip()
     if "block_index" in pos:
+        part = pos.get("word_part")
+        story = f"Word {part['kind']} {part['section_number']} ({part['variant']})" if part else "Word"
         table = "".join(
             f" / {level.get('row_number', '')}:{level.get('column_number', '')}"
             for level in pos.get("word_table_path", [])
         )
-        return f"Word block {pos['block_index']}{table}"
+        boxes = "".join(f" / text box {step['textbox_index']}" for step in pos.get("word_textbox_path", []))
+        return f"{story} block {pos['block_index']}{boxes}{table}"
     return "Unknown position"
 
 
@@ -244,23 +253,23 @@ def appendices(
         try:
             payload = prepare_attachment(package, item, work, budget)
             name = payload.name
+            writer = PdfWriter()
             if payload.package is not None:
                 if payload.kind == "xlsx":
                     scan_sheets(payload.package, budget)
-                path = render_office(payload.package, work / "conversion", budget, soffice)
-            elif payload.kind in {"png", "jpeg"}:
-                path = work / "image.pdf"
-                decode_image(payload, budget, output=path)
+                append_office_pages(writer, payload.package, work / "conversion", budget, soffice)
             else:
                 path = payload.path
-            writer = PdfWriter()
-            try:
-                with open_pdf(path) as reader:
-                    append_pages(writer, reader, budget.limits.pages)
-                    remaining = min(staging_limit - staged, budget.limits.pdf_bytes)
-                    write_pdf(writer, target, budget, maximum=remaining)
-            except (PdfReadError, ValueError, TypeError, KeyError) as exc:
-                raise ServiceError("DOCUMENT_CORRUPT") from exc
+                if payload.kind in {"png", "jpeg"}:
+                    path = work / "image.pdf"
+                    decode_image(payload, budget, output=path)
+                try:
+                    with open_pdf(path) as reader:
+                        append_pages(writer, reader, budget.limits.pages)
+                except (PdfReadError, ValueError, TypeError, KeyError) as exc:
+                    raise ServiceError("DOCUMENT_CORRUPT") from exc
+            remaining = min(staging_limit - staged, budget.limits.pdf_bytes)
+            write_pdf(writer, target, budget, maximum=remaining)
             staged += target.stat().st_size
             total += len(writer.pages)
             if total > budget.limits.pages:

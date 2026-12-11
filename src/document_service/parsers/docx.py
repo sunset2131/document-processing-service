@@ -1,5 +1,6 @@
 import zipfile
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from docx import Document
 from docx.oxml.ns import qn
@@ -11,38 +12,99 @@ from ..models import Block, Budget, EmbeddedAttachment, ParsedDocument, location
 from ..office import OfficePackage, Relationship, local_name
 
 SUPPORTED = {"p", "tbl"}
+MARKUP_COMPATIBILITY = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+TEXTBOX = qn("w:txbxContent")
+OBJECT_CONTAINERS = {"drawing", "pict", "object"}
 
 
 @dataclass
 class WordParser:
     doc: object
-    relations: dict[str, Relationship]
+    package: OfficePackage
+    archive: zipfile.ZipFile
     budget: Budget | None
-    blocks: list[Block] = field(default_factory=list)
     text: list[str] = field(default_factory=list)
     embedded: list[EmbeddedAttachment] = field(default_factory=list)
     warnings: list[dict] = field(default_factory=list)
     numbering_counts: dict[tuple[int, int], int] = field(default_factory=dict)
 
     def parse(self) -> ParsedDocument:
-        for index, element in enumerate(self.doc.element.body, start=1):
-            name = local_name(element.tag)
-            position = location(block_index=index)
-            if name in SUPPORTED:
-                self.blocks.extend(self.read_block(element, self.doc, position))
-            elif name not in {"sectPr", "bookmarkStart", "bookmarkEnd", "proofErr"}:
-                self.warnings.append(
-                    warning("WORD_BLOCK_SKIPPED", "A Word body block was skipped.", position)
-                )
-        if any(link.kind in {"header", "footer"} for link in self.relations.values()):
-            self.warnings.append(
-                warning("WORD_SECONDARY_CONTENT_SKIPPED", "Headers and footers are outside the body.")
-            )
-        return ParsedDocument(self.blocks, "\n".join(self.text), self.warnings, self.embedded)
+        relations = self.package.relationships(self.archive, self.package.main)
+        blocks = self.read_story(self.doc.element.body, self.doc, location(), relations)
+        blocks.extend(self.read_header_footer(relations))
+        return ParsedDocument(blocks, "\n".join(self.text), self.warnings, self.embedded)
 
-    def read_block(self, element, parent, position: dict) -> list[Block]:
+    def read_header_footer(self, relations: dict[str, Relationship]) -> list[Block]:
+        blocks = []
+        seen = set()
+        for number, section in enumerate(self.doc.element.sectPr_lst, 1):
+            for kind, root in (("header", qn("w:hdr")), ("footer", qn("w:ftr"))):
+                for ref in section.findall(qn(f"w:{kind}Reference")):
+                    key = ref.get(qn("r:id"))
+                    relation = relations.get(key)
+                    story = self.doc.part.related_parts.get(key)
+                    element = getattr(story, "element", None)
+                    variant = ref.get(qn("w:type"), "default")
+                    if (
+                        relation is None
+                        or relation.kind != kind
+                        or not relation.target
+                        or element is None
+                        or element.tag != root
+                        or variant not in {"default", "first", "even"}
+                    ):
+                        self.warnings.append(
+                            warning("WORD_PART_UNAVAILABLE", "A Word header or footer could not be read.")
+                        )
+                        continue
+                    if relation.target in seen:
+                        continue
+                    seen.add(relation.target)
+                    source = location(
+                        word_part={
+                            "kind": kind,
+                            "path": relation.target,
+                            "section_number": number,
+                            "variant": variant,
+                        }
+                    )
+                    part_links = self.package.relationships(self.archive, relation.target)
+                    children = self.read_story(element, SimpleNamespace(part=story), source, part_links)
+                    if any(has_content(block) for block in children):
+                        blocks.append(
+                            {"type": f"word_{kind}", "source_location": source, "children": children}
+                        )
+        return blocks
+
+    def read_story(self, element, parent, position: dict, relations: dict[str, Relationship]) -> list[Block]:
+        blocks = []
+        preceding_counts = self.numbering_counts
+        self.numbering_counts = {}
+        textbox_path = position.get("word_textbox_path")
+        block_label = "block" if textbox_path or "word_part" in position else "body block"
+        try:
+            for index, child in enumerate(element, 1):
+                if not isinstance(child.tag, str):
+                    continue
+                name = local_name(child.tag)
+                if textbox_path:
+                    anchor = [*textbox_path[:-1], {**textbox_path[-1], "block_index": index}]
+                    source = {**position, "word_textbox_path": anchor}
+                else:
+                    source = {**position, "block_index": index}
+                if name in SUPPORTED:
+                    blocks.extend(self.read_block(child, parent, source, relations))
+                elif name not in {"sectPr", "bookmarkStart", "bookmarkEnd", "proofErr"}:
+                    self.warnings.append(
+                        warning("WORD_BLOCK_SKIPPED", f"A Word {block_label} was skipped.", source)
+                    )
+        finally:
+            self.numbering_counts = preceding_counts
+        return blocks
+
+    def read_block(self, element, parent, position: dict, relations: dict[str, Relationship]) -> list[Block]:
         if local_name(element.tag) == "tbl":
-            return [self.read_table(element, parent, position)]
+            return [self.read_table(element, parent, position, relations)]
         paragraph = Paragraph(element, parent)
         text = paragraph.text
         block = {"type": "paragraph", "text": text, "source_location": position}
@@ -50,9 +112,7 @@ class WordParser:
         if text.strip() and self.budget is not None:
             self.budget.add_text(text)
             self.text.append(text)
-        extras = self.inline_objects(element, position)
-        if any(local_name(part.tag) == "txbxContent" for part in element.iter()):
-            self.warnings.append(warning("WORD_TEXTBOX_SKIPPED", "Text-box text was skipped.", position))
+        extras = self.inline_objects(element, parent, position, relations)
         return [block, *extras]
 
     def add_paragraph_semantics(self, paragraph: Paragraph, block: Block) -> None:
@@ -88,7 +148,10 @@ class WordParser:
         level_id = child_int(props, "ilvl", 0)
         if not num_id or not 0 <= level_id <= 8:
             return
-        numbering = self.doc.part.numbering_part.element
+        try:
+            numbering = self.doc.part.numbering_part.element
+        except NotImplementedError:
+            return
         num = next((n for n in numbering.findall(qn("w:num")) if n.get(qn("w:numId")) == str(num_id)), None)
         if num is None:
             return
@@ -132,17 +195,29 @@ class WordParser:
             if 0 <= ordinal <= 999_999_999:
                 block["list_ordinal"] = ordinal
 
-    def inline_objects(self, element, position: dict) -> list[Block]:
+    def inline_objects(
+        self, element, parent, position: dict, relations: dict[str, Relationship]
+    ) -> list[Block]:
         blocks = []
-        for child in element.iter():
+        textbox_index = 0
+        for child, inside_object in inline_nodes(element):
             name = local_name(child.tag)
-            if name in {"drawing", "pict"} and not any(
-                local_name(parent.tag) in {"pict", "drawing", "object"} for parent in child.iterancestors()
-            ):
+            if child.tag == TEXTBOX:
+                textbox_index += 1
+                source = dict(position)
+                step = {"textbox_index": textbox_index}
+                if table_path := source.pop("word_table_path", None):
+                    step["anchor_table_path"] = table_path
+                source["word_textbox_path"] = [*source.get("word_textbox_path", []), step]
+                children = self.read_story(child, parent, source, relations)
+                if any(has_content(block) for block in children):
+                    blocks.append({"type": "word_textbox", "source_location": source, "children": children})
+            elif name in {"drawing", "pict"} and not inside_object:
+                graphics = [node for node, _ in inline_nodes(child)]
                 label = next(
                     (
                         part.get("descr") or part.get("title")
-                        for part in child.iter()
+                        for part in graphics
                         if local_name(part.tag) == "docPr"
                     ),
                     None,
@@ -150,12 +225,12 @@ class WordParser:
                 image_ref = next(
                     (
                         part.get(qn("r:embed")) or part.get(qn("r:id"))
-                        for part in child.iter()
+                        for part in graphics
                         if local_name(part.tag) in {"blip", "imagedata"}
                     ),
                     None,
                 )
-                if not image_ref and not label:
+                if not image_ref and (not label or any(node.tag == TEXTBOX for node in graphics)):
                     continue
                 image = {"type": "image", "source_location": position}
                 if label:
@@ -163,7 +238,7 @@ class WordParser:
                 blocks.append(image)
             if name not in {"OLEObject", "objectEmbed", "objectLink"}:
                 continue
-            relation = self.relations.get(child.get(qn("r:id"), ""))
+            relation = relations.get(child.get(qn("r:id"), ""))
             part = relation.target if relation else None
             filename = part.rsplit("/", 1)[-1] if part else None
             native = bool(relation and relation.kind == "oleObject")
@@ -175,7 +250,7 @@ class WordParser:
             blocks.append(marker)
         return blocks
 
-    def read_table(self, element, parent, position: dict) -> Block:
+    def read_table(self, element, parent, position: dict, relations: dict[str, Relationship]) -> Block:
         rows = []
         previous: dict[int, Block] = {}
         for row_number, row in enumerate(element.findall(qn("w:tr")), 1):
@@ -221,7 +296,7 @@ class WordParser:
                         source = {**position, "word_table_path": path}
                         kind = local_name(node.tag)
                         if kind in SUPPORTED:
-                            cell_block["children"].extend(self.read_block(node, owner, source))
+                            cell_block["children"].extend(self.read_block(node, owner, source, relations))
                         elif kind not in {"bookmarkStart", "bookmarkEnd", "proofErr"}:
                             self.warnings.append(
                                 warning("WORD_BLOCK_SKIPPED", "A Word table cell block was skipped.", source)
@@ -233,6 +308,38 @@ class WordParser:
             previous = current
             rows.append(row_block)
         return {"type": "table", "children": rows, "source_location": position}
+
+
+def inline_nodes(element, inside_object: bool = False):
+    for child in element:
+        if child.tag == MARKUP_COMPATIBILITY + "AlternateContent":
+            branches = [
+                node
+                for node in child
+                if node.tag
+                in {
+                    MARKUP_COMPATIBILITY + "Choice",
+                    MARKUP_COMPATIBILITY + "Fallback",
+                }
+            ]
+            if branches:
+                # Modern DrawingML and legacy VML often describe the same text box.
+                branch = next(
+                    (node for node in branches if node.find(f".//{TEXTBOX}") is not None), branches[0]
+                )
+                yield from inline_nodes(branch, inside_object)
+        elif isinstance(child.tag, str):
+            yield child, inside_object
+            if child.tag != TEXTBOX:
+                yield from inline_nodes(child, inside_object or local_name(child.tag) in OBJECT_CONTAINERS)
+
+
+def has_content(block: Block) -> bool:
+    return (
+        bool(block.get("text", "").strip())
+        or block["type"] in {"image", "attachment"}
+        or any(has_content(child) for child in block.get("children", []))
+    )
 
 
 def child_int(node, name: str, default: int) -> int:
@@ -249,7 +356,7 @@ def parse_docx(
     try:
         doc = Document(package.path)
         with zipfile.ZipFile(package.path) as archive:
-            parser = WordParser(doc, package.relationships(archive, package.main), budget)
+            parser = WordParser(doc, package, archive, budget)
             result = parser.parse()
     except (ValueError, KeyError, OSError, AttributeError, SyntaxError) as exc:
         raise ServiceError("DOCUMENT_CORRUPT") from exc

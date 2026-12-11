@@ -80,10 +80,11 @@ async def run_job(job: Job, workspace: Path, settings: Settings) -> JobResult:
                 await cleanup
                 raise
 
-    status_path = workspace / "error"
+    status_path = workspace / "error.json"
     if status_path.exists():
-        code = status_path.read_text(encoding="ascii")
-        raise ServiceError(code if code in ERRORS else "INTERNAL_ERROR")
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        code = status["code"]
+        raise ServiceError(code if code in ERRORS else "INTERNAL_ERROR", diagnostic=status.get("diagnostic"))
     is_json = job.operation == "parse"
     path = workspace / ("result.json" if is_json else "result.pdf")
     if process.returncode or not path.is_file():

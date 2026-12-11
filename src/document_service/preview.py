@@ -88,7 +88,14 @@ def stage_for_preview(package: OfficePackage, target: Path) -> None:
         for item in source.infolist():
             if item.is_dir():
                 continue
-            if item.filename.endswith(".rels"):
+            if item.filename == package.main:
+                original = source.read(item)
+                root = xml_parse(original)
+                parent, child = ("document", "body") if package.format == "docx" else ("workbook", "sheets")
+                if local_name(root.tag) != parent or root.find(f"{{*}}{child}") is None:
+                    raise ServiceError("DOCUMENT_CORRUPT")
+                sink.writestr(item.filename, original)
+            elif item.filename.endswith(".rels"):
                 original = source.read(item)
                 relationships = xml_parse(original)
                 external = [rel for rel in relationships if rel.get("TargetMode", "").lower() == "external"]
@@ -134,13 +141,44 @@ def render_office(package: OfficePackage, workspace: Path, budget: Budget, soffi
             check=False,
         )
     except (FileNotFoundError, PermissionError) as exc:
-        raise ServiceError("SERVICE_UNAVAILABLE") from exc
+        raise ServiceError(
+            "SERVICE_UNAVAILABLE", diagnostic=f"outcome=launch_failed errno={exc.errno}"
+        ) from exc
+    except OSError as exc:
+        raise ServiceError(
+            "CONVERSION_ENGINE_FAILED", diagnostic=f"outcome=launch_failed errno={exc.errno}"
+        ) from exc
     pdf = workspace / "office.pdf"
-    if result.returncode or not pdf.is_file():
-        raise ServiceError("DOCUMENT_CONVERSION_FAILED")
-    if pdf.stat().st_size > budget.limits.pdf_bytes:
+    if result.returncode:
+        raise ServiceError(
+            "CONVERSION_ENGINE_FAILED", diagnostic=f"outcome=nonzero_exit exit_code={result.returncode}"
+        )
+    if not pdf.is_file():
+        raise ServiceError("CONVERSION_ENGINE_FAILED", diagnostic="outcome=missing_output exit_code=0")
+    size = pdf.stat().st_size
+    if not size:
+        raise ServiceError("CONVERSION_ENGINE_FAILED", diagnostic="outcome=empty_output exit_code=0")
+    if size > budget.limits.pdf_bytes:
         raise ServiceError("RESULT_LIMIT_EXCEEDED")
     return pdf
+
+
+def append_office_pages(
+    writer: PdfWriter, package: OfficePackage, workspace: Path, budget: Budget, soffice: str
+) -> int:
+    path = render_office(package, workspace, budget, soffice)
+    try:
+        with open_pdf(path) as reader:
+            if not len(reader.pages):
+                raise ServiceError("CONVERSION_ENGINE_FAILED", diagnostic="outcome=no_pages exit_code=0")
+            append_pages(writer, reader, budget.limits.pages)
+    except ServiceError as exc:
+        if exc.code not in {"DOCUMENT_CORRUPT", "DOCUMENT_ENCRYPTED"}:
+            raise
+        raise ServiceError("CONVERSION_ENGINE_FAILED", diagnostic="outcome=invalid_pdf exit_code=0") from exc
+    except (PdfReadError, OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        raise ServiceError("CONVERSION_ENGINE_FAILED", diagnostic="outcome=invalid_pdf exit_code=0") from exc
+    return path.stat().st_size
 
 
 def open_pdf(path: Path) -> PdfReader:

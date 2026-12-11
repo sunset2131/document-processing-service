@@ -1,9 +1,16 @@
 import io
+import logging
 import shutil
+import sys
+import zipfile
 
 import pytest
+from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from pypdf import PdfReader
+
+from document_service.app import create_app
+from document_service.config import Settings
 
 PREVIEW = "/v1/office/preview.pdf"
 
@@ -62,3 +69,55 @@ def test_inline_office_images_respect_pixel_limit(tmp_path):
         assert parsed.status_code == 200 and any(b["type"] == "image" for b in parsed.json()["blocks"])
         response = client.post(PREVIEW, files={"file": ("image.docx", output.getvalue())})
     assert response.status_code == 413 and response.json()["code"] == "INPUT_LIMIT_EXCEEDED"
+
+
+@pytest.mark.parametrize(
+    "command, outcome, exit_code",
+    [
+        ("raise SystemExit(42)", "nonzero_exit", 42),
+        ("pass", "missing_output", 0),
+        ("Path('office.pdf').touch()", "empty_output", 0),
+        ("Path('office.pdf').write_bytes(b'not a PDF')", "invalid_pdf", 0),
+    ],
+)
+def test_converter_failure_is_retryable_service_error(
+    tmp_path, word_file, caplog, command, outcome, exit_code
+):
+    engine = tmp_path / "soffice"
+    engine.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n{command}\n", encoding="utf-8")
+    engine.chmod(0o700)
+    jobs = tmp_path / "jobs"
+    settings = Settings(tokens={"tests": "test"}, work_root=jobs, soffice=str(engine))
+    with TestClient(create_app(settings), headers={"Authorization": "Bearer test"}) as client:
+        with caplog.at_level(logging.WARNING, logger="document_service"):
+            response = client.post(PREVIEW, files={"file": ("normal.docx", word_file)})
+        assert response.status_code == 503, response.text
+        error = response.json()
+        assert error["code"] == "CONVERSION_ENGINE_FAILED" and error["retryable"] is True
+        assert response.headers["X-Request-ID"] == error["request_id"]
+        assert f"request_id={error['request_id']}" in caplog.text
+        assert f"outcome={outcome} exit_code={exit_code}" in caplog.text
+        assert outcome not in response.text
+        assert not list(jobs.iterdir())
+        assert client.post("/v1/office/parse", files={"file": ("normal.docx", word_file)}).status_code == 200
+
+
+def test_invalid_office_input_keeps_file_error_without_converter(tmp_path, word_file):
+    broken = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(word_file)) as source, zipfile.ZipFile(broken, "w") as target:
+        for name in source.namelist():
+            data = b"<document>" if name == "word/document.xml" else source.read(name)
+            target.writestr(name, data)
+    encrypted = bytearray(word_file)
+    central_header = encrypted.index(b"PK\x01\x02")
+    encrypted[central_header + 8] |= 1  # The ZIP entry declares encryption.
+    settings = Settings(tokens={"tests": "test"}, work_root=tmp_path, soffice=str(tmp_path / "missing"))
+    with TestClient(create_app(settings), headers={"Authorization": "Bearer test"}) as client:
+        for payload, code in (
+            (broken.getvalue(), "DOCUMENT_CORRUPT"),
+            (bytes(encrypted), "DOCUMENT_ENCRYPTED"),
+        ):
+            response = client.post(PREVIEW, files={"file": ("document.docx", payload)})
+            assert (response.status_code, response.json()["code"]) == (422, code)
+        response = client.post(PREVIEW, files={"file": ("normal.docx", word_file)})
+    assert (response.status_code, response.json()["code"]) == (503, "SERVICE_UNAVAILABLE")
