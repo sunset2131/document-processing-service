@@ -300,7 +300,8 @@ components:
           type: string
           description: >-
             本文件提取的全文。XLSX 只汇总可见工作表和可见行。Word 先输出正文，保留段后文本框内容，
-            再按节与引用顺序输出不同的页眉及页脚部件。段落及内嵌对象保留插入及移入的内容，跳过删除及移出的内容。
+            再按节与引用顺序输出不同的页眉及页脚部件。保留插入及移入的内容，跳过删除及移出的内容和删除行。
+            删除或移出的段落标记会在同一块容器内合并相邻段落。
             TXT 支持 UTF-8、GB18030 及带 BOM 的 UTF-8、UTF-16、UTF-32，
             换行统一为 LF。仅有图片等可用结构块时为空字符串。
         markdown:
@@ -317,7 +318,7 @@ components:
         block_index:
           type: integer
           minimum: 1
-          description: Word 正文或 word_part 指定部件内的原始顶层块序号。
+          description: Word 正文或 word_part 指定部件内的原始顶层子节点序号。移动范围边界和隐藏块参与计数。
         word_part:
           $ref: '#/components/schemas/WordPart'
         word_table_path:
@@ -333,10 +334,22 @@ components:
         word_xml_path:
           type: array
           minItems: 1
-          description: 经 Word 内容控件展开的块在所属 XML 部件中的绝对子节点路径。自根节点逐级编号，从 1 开始。
+          description: 经 Word 内容控件或修订容器展开的块在所属 XML 部件中的绝对子节点路径。自根节点逐级编号，从 1 开始。
           items:
             type: integer
             minimum: 1
+        word_paragraph_xml_paths:
+          type: array
+          minItems: 2
+          description: >-
+            合并段落的原始段落 XML 路径，顺序与所属部件一致，每级从 1 开始。常规坐标取第一个有可见内容的段落，
+            保留的结束段落标记也纳入此列表。文本框、图片和附件沿用各自宿主段落的坐标。
+          items:
+            type: array
+            minItems: 1
+            items:
+              type: integer
+              minimum: 1
         sheet_name:
           type: string
         row_number:
@@ -402,6 +415,7 @@ components:
         row_number:
           type: integer
           minimum: 1
+          description: Word 表格的原始物理行号。删除行参与编号。
         column_number:
           type: integer
           minimum: 1
@@ -468,6 +482,7 @@ components:
         row_span:
           type: integer
           minimum: 1
+          description: Word 单元格纵向合并覆盖的可见行数。
         column_span:
           type: integer
           minimum: 1

@@ -11,8 +11,11 @@ from ..errors import ServiceError
 from ..models import Block, Budget, EmbeddedAttachment, ParsedDocument, location, warning
 from ..office import OfficePackage, Relationship, local_name
 
-SUPPORTED = {"p", "tbl", "sdt"}
 MARKUP_COMPATIBILITY = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+PARAGRAPH = qn("w:p")
+TABLE = qn("w:tbl")
+CELL = qn("w:tc")
+CELL_PROPERTIES = qn("w:tcPr")
 TEXTBOX = qn("w:txbxContent")
 CONTENT_CONTROL = qn("w:sdt")
 CONTROL_CONTENT = qn("w:sdtContent")
@@ -21,6 +24,20 @@ RUN = qn("w:r")
 INLINE_WRAPPERS = {qn("w:hyperlink"), SIMPLE_FIELD}
 VISIBLE_REVISIONS = {qn("w:ins"), qn("w:moveTo")}
 HIDDEN_REVISIONS = {qn("w:del"), qn("w:moveFrom")}
+PARAGRAPH_MARK_PROPERTIES = f"{qn('w:pPr')}/{qn('w:rPr')}"
+BLOCK_MARKERS = {
+    qn(f"w:{name}")
+    for name in (
+        "sectPr",
+        "bookmarkStart",
+        "bookmarkEnd",
+        "proofErr",
+        "moveFromRangeStart",
+        "moveFromRangeEnd",
+        "moveToRangeStart",
+        "moveToRangeEnd",
+    )
+}
 RUN_TEXT = {qn(f"w:{name}") for name in ("br", "cr", "noBreakHyphen", "ptab", "t", "tab")}
 OBJECT_CONTAINERS = {"drawing", "pict", "object"}
 
@@ -85,46 +102,84 @@ class WordParser:
         return blocks
 
     def read_story(self, element, parent, position: dict, relations: dict[str, Relationship]) -> list[Block]:
-        blocks = []
         preceding_counts = self.numbering_counts
         self.numbering_counts = {}
-        textbox_path = position.get("word_textbox_path")
-        block_label = "block" if textbox_path or "word_part" in position else "body block"
+        block_label = "body block" if element.tag == qn("w:body") else "block"
         try:
-            for index, child in enumerate(element, 1):
-                if not isinstance(child.tag, str):
-                    continue
-                name = local_name(child.tag)
-                if textbox_path:
-                    anchor = [*textbox_path[:-1], {**textbox_path[-1], "block_index": index}]
-                    source = {**position, "word_textbox_path": anchor}
-                else:
-                    source = {**position, "block_index": index}
-                if name in SUPPORTED:
-                    blocks.extend(self.read_block(child, parent, source, relations))
-                elif name not in {"sectPr", "bookmarkStart", "bookmarkEnd", "proofErr"}:
-                    self.warnings.append(
-                        warning("WORD_BLOCK_SKIPPED", f"A Word {block_label} was skipped.", source)
-                    )
+            return self.read_blocks(element, parent, position, relations, block_label)
         finally:
             self.numbering_counts = preceding_counts
+
+    def read_blocks(
+        self, element, parent, position: dict, relations: dict[str, Relationship], block_label: str
+    ) -> list[Block]:
+        blocks = []
+        paragraphs = []
+        for child, source, index in block_children(element, position):
+            if child.tag in BLOCK_MARKERS or child.tag in HIDDEN_REVISIONS:
+                continue
+            if child.tag == PARAGRAPH:
+                paragraphs.append((child, source, index))
+                mark = child.find(PARAGRAPH_MARK_PROPERTIES)
+                if mark is not None and any(revision.tag in HIDDEN_REVISIONS for revision in mark):
+                    continue
+                blocks.extend(self.read_paragraph(paragraphs, parent, relations, end_mark=child))
+                paragraphs.clear()
+                continue
+            if paragraphs:
+                blocks.extend(self.read_paragraph(paragraphs, parent, relations))
+                paragraphs.clear()
+            if child.tag == TABLE:
+                table = self.read_table(child, parent, source, relations)
+                if table["children"]:
+                    blocks.append(table)
+            elif child.tag == CONTENT_CONTROL:
+                blocks.extend(self.read_content_control(child, parent, source, relations))
+            elif child.tag in VISIBLE_REVISIONS:
+                blocks.extend(self.read_blocks(child, parent, source, relations, block_label))
+            else:
+                self.warnings.append(
+                    warning("WORD_BLOCK_SKIPPED", f"A Word {block_label} was skipped.", source)
+                )
+        if paragraphs:
+            blocks.extend(self.read_paragraph(paragraphs, parent, relations))
         return blocks
 
-    def read_block(self, element, parent, position: dict, relations: dict[str, Relationship]) -> list[Block]:
-        position = xml_position(position, element, in_control=element.tag == CONTENT_CONTROL)
-        if element.tag == CONTENT_CONTROL:
-            return self.read_content_control(element, parent, position, relations)
-        if local_name(element.tag) == "tbl":
-            return [self.read_table(element, parent, position, relations)]
-        paragraph = Paragraph(element, parent)
-        text = "".join(inline_text(element))
+    def read_paragraph(
+        self, paragraphs, parent, relations: dict[str, Relationship], *, end_mark=None
+    ) -> list[Block]:
+        fragments = []
+        for element, source, index in paragraphs:
+            text = "".join(inline_text(element))
+            if (
+                text
+                or element is end_mark
+                or any(
+                    local_name(node.tag) in OBJECT_CONTAINERS or node.tag == TEXTBOX
+                    for node, _ in inline_nodes(element)
+                )
+            ):
+                fragments.append((element, source, index, text))
+        if not fragments:
+            return []
+        position = fragments[0][1]
+        if len(fragments) > 1:
+            parent_path = xml_path(fragments[0][0].getparent())
+            position = {
+                **position,
+                "word_paragraph_xml_paths": [[*parent_path, index] for _, _, index, _ in fragments],
+            }
+        text = "".join(fragment[3] for fragment in fragments)
         block = {"type": "paragraph", "text": text, "source_location": position}
-        self.add_paragraph_semantics(paragraph, block)
+        if end_mark is not None:
+            self.add_paragraph_semantics(Paragraph(end_mark, parent), block)
         if text.strip() and self.budget is not None:
             self.budget.add_text(text)
             self.text.append(text)
-        extras = self.inline_objects(element, parent, position, relations)
-        return [block, *extras]
+        blocks = [block]
+        for element, source, _, _ in fragments:
+            blocks.extend(self.inline_objects(element, parent, source, relations))
+        return blocks
 
     def read_content_control(
         self, element, parent, position: dict, relations: dict[str, Relationship]
@@ -135,20 +190,7 @@ class WordParser:
                 warning("WORD_BLOCK_SKIPPED", "A Word content control has no content.", position)
             )
             return []
-        blocks = []
-        for child, _ in content_children(content):
-            name = local_name(child.tag)
-            if name in SUPPORTED:
-                blocks.extend(self.read_block(child, parent, position, relations))
-            elif name not in {"bookmarkStart", "bookmarkEnd", "proofErr"}:
-                self.warnings.append(
-                    warning(
-                        "WORD_BLOCK_SKIPPED",
-                        "A Word content control block was skipped.",
-                        xml_position(position, child),
-                    )
-                )
-        return blocks
+        return self.read_blocks(content, parent, position, relations, "content control block")
 
     def add_paragraph_semantics(self, paragraph: Paragraph, block: Block) -> None:
         props = paragraph._p.pPr
@@ -287,13 +329,14 @@ class WordParser:
 
     def read_table(self, element, parent, position: dict, relations: dict[str, Relationship]) -> Block:
         rows = []
-        previous: dict[int, Block] = {}
+        previous: dict[tuple[int, int], Block] = {}
         direct_rows = (
             (child, wrapped) for child, wrapped in content_children(element) if child.tag == qn("w:tr")
         )
         for row_number, (row, wrapped_row) in enumerate(direct_rows, 1):
             props = row.find(qn("w:trPr"))
             header = props.find(qn("w:tblHeader")) if props is not None else None
+            deleted = props is not None and props.find(qn("w:del")) is not None
             column = 1 + (child_int(props, "gridBefore", 0) if props is not None else 0)
             row_path = position.get("word_table_path", []) + [{"row_number": row_number}]
             row_position = xml_position(
@@ -308,54 +351,75 @@ class WordParser:
                 row_block["is_header"] = True
             current = {}
             for cell, wrapped_cell in content_children(row):
-                if cell.tag != qn("w:tc"):
+                if cell.tag != CELL:
                     continue
-                props = cell.find(qn("w:tcPr"))
+                props = cell.find(CELL_PROPERTIES)
                 span = max(1, child_int(props, "gridSpan", 1)) if props is not None else 1
                 merge = props.find(qn("w:vMerge")) if props is not None else None
+                slot = (column, span)
+                column += span
                 if (
                     merge is not None
                     and merge.get(qn("w:val"), "continue") == "continue"
-                    and column in previous
+                    and (anchor := previous.get(slot)) is not None
                 ):
-                    anchor = previous[column]
-                    anchor["row_span"] = anchor.get("row_span", 1) + 1
-                    current[column] = anchor
-                else:
-                    cell_path = position.get("word_table_path", []) + [
-                        {"row_number": row_number, "column_number": column}
-                    ]
-                    cell_position = xml_position(
-                        {**row_position, "word_table_path": cell_path}, cell, in_control=wrapped_cell
-                    )
-                    cell_block = {
-                        "type": "cell",
-                        "source_location": cell_position,
-                        "children": [],
-                    }
-                    if span > 1:
-                        cell_block["column_span"] = span
-                    owner = _Cell(cell, parent)
-                    children = [
-                        node for node in cell if isinstance(node.tag, str) and node.tag != qn("w:tcPr")
-                    ]
-                    for index, node in enumerate(children, 1):
-                        path = cell_path[:-1] + [{**cell_path[-1], "cell_block_index": index}]
-                        source = {**cell_position, "word_table_path": path}
-                        kind = local_name(node.tag)
-                        if kind in SUPPORTED:
-                            cell_block["children"].extend(self.read_block(node, owner, source, relations))
-                        elif kind not in {"bookmarkStart", "bookmarkEnd", "proofErr"}:
-                            self.warnings.append(
-                                warning("WORD_BLOCK_SKIPPED", "A Word table cell block was skipped.", source)
-                            )
-                    row_block["children"].append(cell_block)
-                    if merge is not None:
-                        current[column] = cell_block
-                column += span
+                    # A deleted continuation preserves the source merge but adds no visible row.
+                    current[slot] = anchor
+                    if not deleted:
+                        anchor["row_span"] = anchor.get("row_span", 1) + 1
+                    continue
+                if deleted:
+                    continue
+                cell_path = row_path[:-1] + [{**row_path[-1], "column_number": slot[0]}]
+                cell_position = xml_position(
+                    {**row_position, "word_table_path": cell_path}, cell, in_control=wrapped_cell
+                )
+                cell_block = {
+                    "type": "cell",
+                    "source_location": cell_position,
+                    "children": self.read_blocks(
+                        cell, _Cell(cell, parent), cell_position, relations, "table cell block"
+                    ),
+                }
+                if span > 1:
+                    cell_block["column_span"] = span
+                row_block["children"].append(cell_block)
+                if merge is not None:
+                    current[slot] = cell_block
             previous = current
-            rows.append(row_block)
+            if not deleted:
+                rows.append(row_block)
         return {"type": "table", "children": rows, "source_location": position}
+
+
+def block_children(element, position: dict):
+    cell_index = 0
+    wrapped = "word_xml_path" in position or element.tag in VISIBLE_REVISIONS
+    parent_path = None
+    for index, child in enumerate(element, 1):
+        if not isinstance(child.tag, str):
+            continue
+        if element.tag == CELL:
+            if child.tag == CELL_PROPERTIES:
+                continue
+            cell_index += 1
+            path = position["word_table_path"]
+            source = {
+                **position,
+                "word_table_path": [*path[:-1], {**path[-1], "cell_block_index": cell_index}],
+            }
+        elif element.tag == TEXTBOX:
+            path = position["word_textbox_path"]
+            source = {**position, "word_textbox_path": [*path[:-1], {**path[-1], "block_index": index}]}
+        elif element.tag == CONTROL_CONTENT or element.tag in VISIBLE_REVISIONS:
+            source = position
+        else:
+            source = {**position, "block_index": index}
+        if wrapped or child.tag == CONTENT_CONTROL:
+            if parent_path is None:
+                parent_path = xml_path(element)
+            source = {**source, "word_xml_path": [*parent_path, index]}
+        yield child, source, index
 
 
 def content_children(element):
@@ -373,11 +437,15 @@ def content_children(element):
 def xml_position(position: dict, element, *, in_control: bool = False) -> dict:
     if not in_control and "word_xml_path" not in position:
         return position
+    return {**position, "word_xml_path": xml_path(element)}
+
+
+def xml_path(element) -> list[int]:
     indices = []
     for parent in element.iterancestors():
         indices.append(parent.index(element) + 1)
         element = parent
-    return {**position, "word_xml_path": indices[::-1]}
+    return indices[::-1]
 
 
 def visible_inline_children(element):

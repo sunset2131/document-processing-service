@@ -174,7 +174,7 @@ def test_word_header_content_controls_keep_paragraphs_rows_and_positions(client)
 
 
 def append_word_xml(element, xml):
-    wrapper = parse_xml(f"<w:customXml {nsdecls('w', 'r')}>{xml}</w:customXml>")
+    wrapper = parse_xml(f"<w:customXml {nsdecls('w', 'r', 'wp')}>{xml}</w:customXml>")
     element.extend(list(wrapper))
 
 
@@ -182,6 +182,31 @@ def wrap_revision(element, kind, revision_id):
     revision = parse_xml(f'<w:{kind} {nsdecls("w")} w:id="{revision_id}" w:author="Test"/>')
     element.getparent().replace(element, revision)
     revision.append(element)
+
+
+def revise_paragraph_mark(paragraph, kind, revision_id):
+    append_word_xml(
+        paragraph._p.get_or_add_pPr(),
+        f'<w:rPr><w:{kind} w:id="{revision_id}" w:author="Test"/></w:rPr>',
+    )
+
+
+def mark_move_range(paragraph, kind, range_id):
+    paragraph._p.addprevious(
+        parse_xml(
+            f'<w:{kind}RangeStart {nsdecls("w")} w:id="{range_id}" w:name="auditMove" w:author="Test"/>'
+        )
+    )
+    paragraph._p.addnext(parse_xml(f'<w:{kind}RangeEnd {nsdecls("w")} w:id="{range_id}"/>'))
+
+
+def add_word_object(paragraph):
+    paragraph._p.append(
+        parse_xml(
+            f'<w:r {nsdecls("w", "r")} xmlns:o="urn:schemas-microsoft-com:office:office">'
+            '<w:object><o:OLEObject r:id="rIdMissing"/></w:object></w:r>'
+        )
+    )
 
 
 def test_word_body_revisions_keep_current_field_values_in_order(client):
@@ -293,3 +318,182 @@ def test_word_textbox_and_shared_header_revisions_keep_visible_evidence_once(cli
     part = {"kind": "header", "path": "word/header1.xml", "section_number": 1, "variant": "default"}
     assert headers[0]["source_location"] == {"origin": "original", "word_part": part}
     assert headers[0]["children"][0]["source_location"] == {**headers[0]["source_location"], "block_index": 1}
+
+
+def test_word_deleted_rows_exclude_contents_and_keep_source_rows_and_visible_merges(client):
+    doc = Document()
+    table = doc.add_table(rows=5, cols=3)
+    cells = [row.cells for row in table.rows]
+    for cell, text in (
+        (cells[0][0], "可见合并起点"),
+        (cells[1][1], "删除的合并起点"),
+        (cells[1][2], "删除行正文"),
+        (cells[2][1], "可见承接"),
+        (cells[2][2], "插入行"),
+        (cells[3][0], "删除的另一合并起点"),
+        (cells[4][0], "可见新起点"),
+        (cells[4][2], "可见末行"),
+    ):
+        cell.text = text
+    for number, value in enumerate(("restart", "continue", "continue", "restart", "continue")):
+        append_word_xml(cells[number][0]._tc.get_or_add_tcPr(), f'<w:vMerge w:val="{value}"/>')
+    for number, value in enumerate(("restart", "continue", "continue", "continue"), 1):
+        append_word_xml(cells[number][1]._tc.get_or_add_tcPr(), f'<w:vMerge w:val="{value}"/>')
+    for number, kind in ((1, "del"), (2, "ins"), (3, "del")):
+        append_word_xml(
+            table.rows[number]._tr.get_or_add_trPr(), f'<w:{kind} w:id="{number}" w:author="Test"/>'
+        )
+    hidden = cells[1][2].paragraphs[0]
+    add_word_object(hidden)
+    add_textbox(hidden, "删除行文本框")
+    append_word_xml(
+        hidden._p, '<w:r><w:drawing><wp:docPr id="1" name="hidden" descr="删除行图片"/></w:drawing></w:r>'
+    )
+    cells[1][2].add_table(1, 1).cell(0, 0).text = "删除行内的表格"
+    add_word_object(cells[4][2].paragraphs[0])
+    nested = cells[2][2].add_table(2, 1)
+    nested.cell(0, 0).text = "删除的嵌套行"
+    nested.cell(1, 0).text = "可见嵌套行"
+    append_word_xml(nested.rows[0]._tr.get_or_add_trPr(), '<w:del w:id="5" w:author="Test"/>')
+    wrap_in_content_control(table.rows[1]._tr)
+    removed_table = doc.add_table(rows=1, cols=1)
+    removed_table.cell(0, 0).text = "全表删除"
+    append_word_xml(removed_table.rows[0]._tr.get_or_add_trPr(), '<w:del w:id="6" w:author="Test"/>')
+
+    response = client.post(
+        "/v1/office/parse?includeMarkdown=true&parseAttachments=true",
+        files={"file": ("deleted-rows.docx", saved(doc))},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["doc"]["text"].splitlines() == [
+        "可见合并起点",
+        "可见承接",
+        "插入行",
+        "可见嵌套行",
+        "可见新起点",
+        "可见末行",
+    ]
+    assert all(text in result["doc"]["markdown"] for text in result["doc"]["text"].splitlines())
+    assert "删除" not in result["doc"]["markdown"] and "删除" not in str(result["blocks"])
+    assert result["warnings"] == []
+    (table_block,) = result["blocks"]
+    rows = table_block["children"]
+    assert [row["source_location"]["word_table_path"] for row in rows] == [
+        [{"row_number": number}] for number in (1, 3, 5)
+    ]
+    assert rows[0]["children"][0]["row_span"] == rows[1]["children"][0]["row_span"] == 2
+    assert "row_span" not in rows[2]["children"][0]
+    (nested_text,) = (block for block in descendants(table_block) if block.get("text") == "可见嵌套行")
+    assert nested_text["source_location"]["word_table_path"] == [
+        {"row_number": 3, "column_number": 3, "cell_block_index": 2},
+        {"row_number": 2, "column_number": 1, "cell_block_index": 1},
+    ]
+    (attachment,) = result["attachments"]
+    assert attachment["id"] == "att_1"
+    assert attachment["source_location"]["word_table_path"] == [
+        {"row_number": 5, "column_number": 3, "cell_block_index": 1}
+    ]
+
+
+def test_word_deleted_and_moved_paragraph_marks_preserve_visible_text_and_numbering(client):
+    doc = Document()
+    first = doc.add_paragraph("10.0.", style="List Number")
+    revise_paragraph_mark(first, "del", 1)
+    second = doc.add_paragraph("0.1")
+    add_textbox(second, "后半段的文本框")
+    doc.add_paragraph("首项", style="List Number")
+    moved_from = doc.add_paragraph("移出项", style="List Number")
+    add_textbox(moved_from, "移出的对象")
+    for node, revision_id in zip(list(moved_from._p)[1:], (3, 4), strict=True):
+        wrap_revision(node, "moveFrom", revision_id)
+    revise_paragraph_mark(moved_from, "moveFrom", 5)
+    mark_move_range(moved_from, "moveFrom", 2)
+    moved_to = doc.add_paragraph("移入项", style="List Number")
+    wrap_revision(moved_to._p[-1], "moveTo", 7)
+    revise_paragraph_mark(moved_to, "moveTo", 8)
+    mark_move_range(moved_to, "moveTo", 6)
+    doc.add_paragraph("末项", style="List Number")
+
+    response = client.post(
+        "/v1/office/parse?includeMarkdown=true", files={"file": ("paragraph-revisions.docx", saved(doc))}
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["doc"]["text"].splitlines() == ["10.0.0.1", "后半段的文本框", "首项", "移入项", "末项"]
+    assert [line for line in result["doc"]["markdown"].splitlines() if line] == [
+        r"10\.0\.0\.1",
+        "后半段的文本框",
+        "1. 首项",
+        "2. 移入项",
+        "3. 末项",
+    ]
+    assert result["warnings"] == []
+    joined, textbox, *items = result["blocks"]
+    assert joined["source_location"] == {
+        "origin": "original",
+        "block_index": 1,
+        "word_paragraph_xml_paths": [[1, 1], [1, 2]],
+    }
+    assert textbox["source_location"]["block_index"] == 2
+    assert [item["list_ordinal"] for item in items] == [1, 2, 3]
+    assert [item["source_location"]["block_index"] for item in items] == [3, 8, 10]
+
+
+def test_word_paragraph_revisions_use_local_cell_header_and_textbox_boundaries(client):
+    doc = Document()
+    before_table = doc.add_paragraph("表外")
+    revise_paragraph_mark(before_table, "del", 1)
+    table = doc.add_table(rows=1, cols=2)
+    first_cell, second_cell = table.rows[0].cells
+    first = first_cell.paragraphs[0]
+    first.text = "左"
+    revise_paragraph_mark(first, "del", 2)
+    tail = first_cell.add_paragraph("格")
+    revise_paragraph_mark(tail, "del", 3)
+    second_cell.text = "右格"
+    host = doc.add_paragraph("宿主")
+    box = add_textbox(host, "")
+    box.remove(box[0])
+    append_word_xml(
+        box,
+        """
+        <w:moveFromRangeStart w:id="4" w:name="auditMove" w:author="Test"/>
+        <w:p><w:pPr><w:rPr><w:moveFrom w:id="5" w:author="Test"/></w:rPr></w:pPr>
+          <w:r><w:t>框</w:t></w:r>
+        </w:p>
+        <w:moveFromRangeEnd w:id="4"/>
+        <w:p><w:r><w:t>内</w:t></w:r></w:p>
+        <w:moveToRangeStart w:id="6" w:name="auditMove" w:author="Test"/>
+        <w:p><w:pPr><w:rPr><w:moveTo w:id="7" w:author="Test"/></w:rPr></w:pPr>
+          <w:moveTo w:id="8" w:author="Test"><w:r><w:t>移入片段</w:t></w:r></w:moveTo>
+        </w:p>
+        <w:moveToRangeEnd w:id="6"/>
+        """,
+    )
+    header = doc.sections[0].header
+    head = header.paragraphs[0]
+    head.text = "页"
+    revise_paragraph_mark(head, "del", 10)
+    header.add_paragraph("眉")
+
+    response = client.post(
+        "/v1/office/parse?includeMarkdown=true", files={"file": ("paragraph-scopes.docx", saved(doc))}
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["doc"]["text"].splitlines() == ["表外", "左格", "右格", "宿主", "框内", "移入片段", "页眉"]
+    assert all(text in result["doc"]["markdown"] for text in result["doc"]["text"].splitlines())
+    assert result["warnings"] == []
+    _, table_block, _, box_block, head_block = result["blocks"]
+    left, right = table_block["children"][0]["children"]
+    assert [p["text"] for p in left["children"]] == ["左格"]
+    assert [p["text"] for p in right["children"]] == ["右格"]
+    assert left["children"][0]["source_location"]["word_table_path"] == [
+        {"row_number": 1, "column_number": 1, "cell_block_index": 1}
+    ]
+    assert [p["source_location"]["word_textbox_path"] for p in box_block["children"]] == [
+        [{"textbox_index": 1, "block_index": 2}],
+        [{"textbox_index": 1, "block_index": 6}],
+    ]
+    assert head_block["children"][0]["source_location"]["word_paragraph_xml_paths"] == [[1], [2]]

@@ -12,7 +12,7 @@
 
 每个调用系统使用独立的 Bearer Token。两条接口都用 `multipart/form-data` 的 `file` 字段。解析请求加 `includeMarkdown=true` 时，JSON 同时返回 `doc.text`、`doc.markdown` 和带原文位置的 `blocks`。页面可使用支持 GFM 表格的 Markdown 渲染器；需要查看版式和正文图片时使用 PDF。
 
-Word 段落文本和内嵌对象按原顺序保留插入及移入的内容，跳过删除及移出的内容。文本框跟随宿主段落，页眉页脚在正文之后按节输出，同一部件只提取一次。Excel 附件锚点可用时返回 A1 坐标，缺失时保留工作表位置并返回警告。TXT 支持 UTF-8、GB18030（含 GBK 和 GB2312）及带 BOM 的 UTF-8、UTF-16、UTF-32，统一换行后仍按原始行号定位。
+Word 保留插入及移入的内容，跳过删除及移出的内容和整条删除行。可见行沿用原始物理行号。删除或移出的段落标记会合并同一块容器内的相邻段落，合并段返回原段落的 XML 路径。文本框跟随宿主段落，页眉页脚在正文之后按节输出，同一部件只提取一次。Excel 附件锚点可用时返回 A1 坐标，缺失时保留工作表位置并返回警告。TXT 支持 UTF-8、GB18030（含 GBK 和 GB2312）及带 BOM 的 UTF-8、UTF-16、UTF-32，统一换行后仍按原始行号定位。
 
 `GET /health/live` 检查进程，`GET /health/ready` 检查 LibreOffice 能否运行版本查询。探针无需 Bearer Token。转换进程异常或未生成可用 PDF 时返回 `503 CONVERSION_ENGINE_FAILED`，调用方可用 `X-Request-ID` 关联日志。
 
