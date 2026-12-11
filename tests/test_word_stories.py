@@ -514,6 +514,8 @@ def test_word_deleted_rows_exclude_contents_and_keep_source_rows_and_visible_mer
         append_word_xml(
             table.rows[number]._tr.get_or_add_trPr(), f'<w:{kind} w:id="{number}" w:author="Test"/>'
         )
+    # Removing the entire row also removes the gap from its individually deleted continuation.
+    mark_cell_deleted(cells[1][0], 9)
     hidden = cells[1][2].paragraphs[0]
     add_word_object(hidden)
     add_textbox(hidden, "删除行文本框")

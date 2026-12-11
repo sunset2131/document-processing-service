@@ -358,7 +358,7 @@ class WordParser:
                 span = max(1, child_int(props, "gridSpan", 1)) if props is not None else 1
                 slot = (column, span)
                 column += span
-                if props is not None and props.find(qn("w:cellDel")) is not None:
+                if not row_deleted and props is not None and props.find(qn("w:cellDel")) is not None:
                     has_deleted_cells = True
                     continue
                 merge = props.find(qn("w:vMerge")) if props is not None else None
