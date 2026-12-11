@@ -300,7 +300,8 @@ components:
           type: string
           description: >-
             本文件提取的全文。XLSX 只汇总可见工作表和可见行。Word 先输出正文，保留段后文本框内容，
-            再按节与引用顺序输出不同的页眉及页脚部件。保留插入及移入的内容，跳过删除及移出的内容和删除行。
+            再按节与引用顺序输出不同的页眉及页脚部件。保留插入及移入的内容，跳过删除及移出的内容、
+            删除行和当前标记为删除的单元格。
             删除或移出的段落标记会在同一块容器内合并相邻段落。
             TXT 支持 UTF-8、GB18030 及带 BOM 的 UTF-8、UTF-16、UTF-32，
             换行统一为 LF。仅有图片等可用结构块时为空字符串。
@@ -415,10 +416,11 @@ components:
         row_number:
           type: integer
           minimum: 1
-          description: Word 表格的原始物理行号。删除行参与编号。
+          description: Word 表格的原始物理行号。删除行及单元格全部删除的行均参与编号。
         column_number:
           type: integer
           minimum: 1
+          description: Word 表格的原始物理列号。计入行首省略的列及删除单元格占用的列。
         cell_block_index:
           type: integer
           minimum: 1

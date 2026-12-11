@@ -336,7 +336,7 @@ class WordParser:
         for row_number, (row, wrapped_row) in enumerate(direct_rows, 1):
             props = row.find(qn("w:trPr"))
             header = props.find(qn("w:tblHeader")) if props is not None else None
-            deleted = props is not None and props.find(qn("w:del")) is not None
+            row_deleted = props is not None and props.find(qn("w:del")) is not None
             column = 1 + (child_int(props, "gridBefore", 0) if props is not None else 0)
             row_path = position.get("word_table_path", []) + [{"row_number": row_number}]
             row_position = xml_position(
@@ -350,25 +350,29 @@ class WordParser:
             if header is not None and header.get(qn("w:val"), "1") not in {"false", "off", "0"}:
                 row_block["is_header"] = True
             current = {}
+            has_deleted_cells = False
             for cell, wrapped_cell in content_children(row):
                 if cell.tag != CELL:
                     continue
                 props = cell.find(CELL_PROPERTIES)
                 span = max(1, child_int(props, "gridSpan", 1)) if props is not None else 1
-                merge = props.find(qn("w:vMerge")) if props is not None else None
                 slot = (column, span)
                 column += span
+                if props is not None and props.find(qn("w:cellDel")) is not None:
+                    has_deleted_cells = True
+                    continue
+                merge = props.find(qn("w:vMerge")) if props is not None else None
                 if (
                     merge is not None
                     and merge.get(qn("w:val"), "continue") == "continue"
                     and (anchor := previous.get(slot)) is not None
                 ):
-                    # A deleted continuation preserves the source merge but adds no visible row.
+                    # A continuation in a deleted row carries the anchor without adding to its span.
                     current[slot] = anchor
-                    if not deleted:
+                    if not row_deleted:
                         anchor["row_span"] = anchor.get("row_span", 1) + 1
                     continue
-                if deleted:
+                if row_deleted:
                     continue
                 cell_path = row_path[:-1] + [{**row_path[-1], "column_number": slot[0]}]
                 cell_position = xml_position(
@@ -387,7 +391,8 @@ class WordParser:
                 if merge is not None:
                     current[slot] = cell_block
             previous = current
-            if not deleted:
+            # A row can be visible through merge continuations even with no emitted cells.
+            if not row_deleted and (not has_deleted_cells or row_block["children"] or current):
                 rows.append(row_block)
         return {"type": "table", "children": rows, "source_location": position}
 

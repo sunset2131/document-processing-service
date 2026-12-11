@@ -2,9 +2,13 @@ import io
 from copy import deepcopy
 
 from docx import Document
+from docx.opc.constants import RELATIONSHIP_TYPE
+from docx.opc.packuri import PackURI
+from docx.opc.part import Part
 from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches
+from test_pdf_parse import source_pdf
 
 
 def add_textbox(paragraph, text, *, with_fallback=False):
@@ -200,13 +204,180 @@ def mark_move_range(paragraph, kind, range_id):
     paragraph._p.addnext(parse_xml(f'<w:{kind}RangeEnd {nsdecls("w")} w:id="{range_id}"/>'))
 
 
-def add_word_object(paragraph):
+def add_word_object(paragraph, reference="rIdMissing"):
     paragraph._p.append(
         parse_xml(
             f'<w:r {nsdecls("w", "r")} xmlns:o="urn:schemas-microsoft-com:office:office">'
-            '<w:object><o:OLEObject r:id="rIdMissing"/></w:object></w:r>'
+            f'<w:object><o:OLEObject r:id="{reference}"/></w:object></w:r>'
         )
     )
+
+
+def mark_cell_deleted(cell, revision_id):
+    append_word_xml(cell._tc.get_or_add_tcPr(), f'<w:cellDel w:id="{revision_id}" w:author="Test"/>')
+
+
+def assert_word_deleted_cell_outputs(client):
+    doc = Document()
+    removed, current = doc.add_table(rows=1, cols=2).rows[0].cells
+    removed.text = "RemovedCell"
+    current.text = "CurrentOwner"
+    mark_cell_deleted(removed, 1)
+    append_word_xml(
+        current._tc.get_or_add_tcPr(),
+        '<w:tcPrChange w:id="2" w:author="Test"><w:tcPr>'
+        '<w:cellDel w:id="3" w:author="Test"/></w:tcPr></w:tcPrChange>',
+    )
+
+    response = client.post(
+        "/v1/office/parse?includeMarkdown=true&parseAttachments=true",
+        files={"file": ("two-cells.docx", saved(doc))},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    (table,) = result["blocks"]
+    blocks = list(descendants(table))
+    block_text = "\n".join(block.get("text", "") for block in blocks)
+    outputs = [result["doc"]["text"], block_text, result["doc"]["markdown"]]
+    assert [output.count("RemovedCell") for output in outputs] == [0, 0, 0]
+    assert [output.count("CurrentOwner") for output in outputs] == [1, 1, 1]
+    (cell,) = (block for block in blocks if block["type"] == "cell")
+    assert cell["source_location"]["word_table_path"] == [{"row_number": 1, "column_number": 2}]
+    assert result["warnings"] == []
+
+
+def test_word_deleted_cell_keeps_only_current_evidence(client):
+    assert_word_deleted_cell_outputs(client)
+
+
+def test_word_deleted_spanning_cell_skips_objects_and_keeps_physical_columns(client):
+    doc = Document()
+    table = doc.add_table(rows=1, cols=6)
+    omitted = table.cell(0, 0)
+    removed = table.cell(0, 1).merge(table.cell(0, 2))
+    current = table.cell(0, 3).merge(table.cell(0, 4))
+    right = table.cell(0, 5)
+    omitted._tc.getparent().remove(omitted._tc)
+    append_word_xml(table.rows[0]._tr.get_or_add_trPr(), '<w:gridBefore w:val="1"/>')
+    removed.text, current.text, right.text = "RemovedCell", "CurrentOwner", "RightCell"
+    mark_cell_deleted(removed, 1)
+    wrap_in_content_control(removed._tc)
+    hidden = removed.paragraphs[0]
+    add_textbox(hidden, "RemovedTextbox")
+    append_word_xml(
+        hidden._p, '<w:r><w:drawing><wp:docPr id="1" name="hidden" descr="RemovedImage"/></w:drawing></w:r>'
+    )
+    removed.add_table(1, 1).cell(0, 0).text = "RemovedNestedTable"
+    for cell, filename in ((removed, "RemovedAttachment.pdf"), (current, "CurrentAttachment.pdf")):
+        part = Part(PackURI(f"/word/embeddings/{filename}"), "application/pdf", source_pdf())
+        ref = doc.part.relate_to(part, RELATIONSHIP_TYPE.PACKAGE)
+        add_word_object(cell.paragraphs[0], ref)
+
+    response = client.post(
+        "/v1/office/parse?includeMarkdown=true&parseAttachments=true",
+        files={"file": ("deleted-spanning-cell.docx", saved(doc))},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["doc"]["text"].splitlines() == ["CurrentOwner", "RightCell"]
+    assert "Removed" not in response.text
+    assert result["warnings"] == []
+    (table_block,) = result["blocks"]
+    assert [block["type"] for block in descendants(table_block)] == [
+        "table",
+        "table_row",
+        "cell",
+        "paragraph",
+        "attachment",
+        "cell",
+        "paragraph",
+    ]
+    (row,) = table_block["children"]
+    current_cell, right_cell = row["children"]
+    assert current_cell["column_span"] == 2
+    assert [cell["source_location"]["word_table_path"] for cell in (current_cell, right_cell)] == [
+        [{"row_number": 1, "column_number": column}] for column in (4, 6)
+    ]
+    (attachment,) = result["attachments"]
+    assert attachment["id"] == "att_1"
+    assert attachment["file_name"] == "CurrentAttachment.pdf"
+    assert attachment["status"] == "parsed"
+    assert attachment["source_location"]["word_table_path"] == [
+        {"row_number": 1, "column_number": 4, "cell_block_index": 1}
+    ]
+
+
+def test_word_deleted_cells_interrupt_merges_and_keep_visible_continuation_rows(client):
+    doc = Document()
+    table = doc.add_table(rows=6, cols=2)
+    cells = [row.cells for row in table.rows]
+    for cell, text in (
+        (cells[0][0], "MergeAnchor"),
+        (cells[0][1], "RemovedStart"),
+        (cells[1][0], "IgnoredContinuation"),
+        (cells[2][0], "RemovedContinuation"),
+        (cells[2][1], "AfterDeletedStart"),
+        (cells[3][0], "AfterDeletedContinuation"),
+        (cells[4][0], "RemovedRow"),
+        (cells[5][0], "AfterOmittedRow"),
+    ):
+        cell.text = text
+    for number, row in enumerate(cells):
+        value = ' w:val="restart"' if number == 0 else ""
+        append_word_xml(row[0]._tc.get_or_add_tcPr(), f"<w:vMerge{value}/>")
+    append_word_xml(cells[0][1]._tc.get_or_add_tcPr(), '<w:vMerge w:val="restart"/>')
+    for number in (2, 3):
+        append_word_xml(cells[number][1]._tc.get_or_add_tcPr(), "<w:vMerge/>")
+    for revision_id, cell in enumerate((cells[0][1], cells[1][1], cells[2][0], *cells[4]), 1):
+        mark_cell_deleted(cell, revision_id)
+
+    response = client.post(
+        "/v1/office/parse?includeMarkdown=true", files={"file": ("deleted-cell-merges.docx", saved(doc))}
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    texts = ["MergeAnchor", "AfterDeletedStart", "AfterDeletedContinuation", "AfterOmittedRow"]
+    assert result["doc"]["text"].splitlines() == texts
+    assert all(result["doc"]["markdown"].count(text) == 1 for text in texts)
+    assert "Removed" not in response.text and "IgnoredContinuation" not in response.text
+    assert result["warnings"] == []
+    (table_block,) = result["blocks"]
+    rows = table_block["children"]
+    assert [row["source_location"]["word_table_path"] for row in rows] == [
+        [{"row_number": number}] for number in (1, 2, 3, 4, 6)
+    ]
+    assert rows[1]["children"] == []
+    (first_anchor,) = rows[0]["children"]
+    (second_anchor,) = rows[2]["children"]
+    assert first_anchor["row_span"] == second_anchor["row_span"] == 2
+    assert second_anchor["source_location"]["word_table_path"] == [{"row_number": 3, "column_number": 2}]
+    assert "row_span" not in rows[3]["children"][0]
+    assert rows[-1]["children"][0]["source_location"]["word_table_path"] == [
+        {"row_number": 6, "column_number": 1}
+    ]
+
+
+def test_word_table_with_all_cells_deleted_is_omitted(client):
+    doc = Document()
+    table = doc.add_table(rows=1, cols=2)
+    for revision_id, cell in enumerate(table.rows[0].cells, 1):
+        cell.text = "RemovedCell"
+        mark_cell_deleted(cell, revision_id)
+
+    path = "/v1/office/parse?includeMarkdown=true&parseAttachments=true"
+    response = client.post(path, files={"file": ("all-cells-deleted.docx", saved(doc))})
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "DOCUMENT_NO_USABLE_CONTENT"
+
+    doc.add_paragraph("VisibleBody")
+    response = client.post(path, files={"file": ("all-cells-deleted.docx", saved(doc))})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["doc"]["text"] == result["doc"]["markdown"] == "VisibleBody"
+    assert result["warnings"] == result["attachments"] == []
+    (paragraph,) = result["blocks"]
+    assert paragraph["type"] == "paragraph"
+    assert paragraph["source_location"]["block_index"] == 2
 
 
 def test_word_body_revisions_keep_current_field_values_in_order(client):

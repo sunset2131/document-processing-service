@@ -11,6 +11,7 @@ from PIL import Image
 from pypdf import PdfReader
 from test_attachments import embed
 from test_pdf_parse import source_pdf
+from test_word_stories import assert_word_deleted_cell_outputs
 from test_xlsx_parse import workbook_bytes
 
 
@@ -24,6 +25,10 @@ def running_service():
         base_url=url, headers={"Authorization": f"Bearer {token}"}, timeout=85, trust_env=False
     ) as client:
         yield client
+
+
+def test_container_word_deleted_cell_outputs(running_service):
+    assert_word_deleted_cell_outputs(running_service)
 
 
 def test_container_routes_with_attachments(running_service, word_file):
