@@ -300,7 +300,8 @@ components:
           type: string
           description: >-
             本文件提取的全文。XLSX 只汇总可见工作表和可见行。Word 先输出正文，保留段后文本框内容，
-            再按节与引用顺序输出不同的页眉及页脚部件。TXT 支持 UTF-8、GB18030 及带 BOM 的 UTF-8、UTF-16、UTF-32，
+            再按节与引用顺序输出不同的页眉及页脚部件。段落及内嵌对象保留插入及移入的内容，跳过删除及移出的内容。
+            TXT 支持 UTF-8、GB18030 及带 BOM 的 UTF-8、UTF-16、UTF-32，
             换行统一为 LF。仅有图片等可用结构块时为空字符串。
         markdown:
           type: string
@@ -384,7 +385,7 @@ components:
         textbox_index:
           type: integer
           minimum: 1
-          description: 宿主段落中的文本框序号。
+          description: 宿主段落中的可见文本框序号。删除及移出的文本框不参与计数。
         block_index:
           type: integer
           minimum: 1

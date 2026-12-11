@@ -17,7 +17,11 @@ TEXTBOX = qn("w:txbxContent")
 CONTENT_CONTROL = qn("w:sdt")
 CONTROL_CONTENT = qn("w:sdtContent")
 SIMPLE_FIELD = qn("w:fldSimple")
-INLINE_TEXT = {qn("w:r"), qn("w:hyperlink")}
+RUN = qn("w:r")
+INLINE_WRAPPERS = {qn("w:hyperlink"), SIMPLE_FIELD}
+VISIBLE_REVISIONS = {qn("w:ins"), qn("w:moveTo")}
+HIDDEN_REVISIONS = {qn("w:del"), qn("w:moveFrom")}
+RUN_TEXT = {qn(f"w:{name}") for name in ("br", "cr", "noBreakHyphen", "ptab", "t", "tab")}
 OBJECT_CONTAINERS = {"drawing", "pict", "object"}
 
 
@@ -113,11 +117,7 @@ class WordParser:
         if local_name(element.tag) == "tbl":
             return [self.read_table(element, parent, position, relations)]
         paragraph = Paragraph(element, parent)
-        text = (
-            "".join(inline_text(element))
-            if any(child.tag in {CONTENT_CONTROL, SIMPLE_FIELD} for child in element)
-            else paragraph.text
-        )
+        text = "".join(inline_text(element))
         block = {"type": "paragraph", "text": text, "source_location": position}
         self.add_paragraph_semantics(paragraph, block)
         if text.strip() and self.budget is not None:
@@ -380,16 +380,13 @@ def xml_position(position: dict, element, *, in_control: bool = False) -> dict:
     return {**position, "word_xml_path": indices[::-1]}
 
 
-def inline_text(element):
+def visible_inline_children(element):
     for child, _ in content_children(element):
-        if child.tag in INLINE_TEXT:
-            yield child.text
-        elif child.tag == SIMPLE_FIELD:
-            yield from inline_text(child)
-
-
-def inline_nodes(element, inside_object: bool = False):
-    for child, _ in content_children(element):
+        if child.tag in HIDDEN_REVISIONS:
+            continue
+        if child.tag in VISIBLE_REVISIONS:
+            yield from visible_inline_children(child)
+            continue
         if child.tag == MARKUP_COMPATIBILITY + "AlternateContent":
             branches = [
                 node
@@ -405,11 +402,25 @@ def inline_nodes(element, inside_object: bool = False):
                 branch = next(
                     (node for node in branches if node.find(f".//{TEXTBOX}") is not None), branches[0]
                 )
-                yield from inline_nodes(branch, inside_object)
+                yield from visible_inline_children(branch)
         else:
-            yield child, inside_object
-            if child.tag != TEXTBOX:
-                yield from inline_nodes(child, inside_object or local_name(child.tag) in OBJECT_CONTAINERS)
+            yield child
+
+
+def inline_text(element):
+    for child in visible_inline_children(element):
+        if child.tag == RUN:
+            # Use the same text elements and conversions as an ordinary Word run.
+            yield from (str(part) for part in visible_inline_children(child) if part.tag in RUN_TEXT)
+        elif child.tag in INLINE_WRAPPERS:
+            yield from inline_text(child)
+
+
+def inline_nodes(element, inside_object: bool = False):
+    for child in visible_inline_children(element):
+        yield child, inside_object
+        if child.tag != TEXTBOX:
+            yield from inline_nodes(child, inside_object or local_name(child.tag) in OBJECT_CONTAINERS)
 
 
 def has_content(block: Block) -> bool:

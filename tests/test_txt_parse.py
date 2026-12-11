@@ -36,6 +36,26 @@ def test_invalid_text(client, payload, status, code):
     assert (response.status_code, response.json()["code"]) == (status, code)
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["“Audit owner”: André\r\n", "José’s café — ‘ready’\r\n\r\nStatus\tReady"],
+    ids=["synthetic-double-quotes", "synthetic-single-quotes"],
+)
+def test_resaving_synthetic_western_text_as_utf8(client, text):
+    legacy = client.post(PARSE, files={"file": ("synthetic.txt", text.encode("cp1252"))})
+    assert (legacy.status_code, legacy.json()["code"]) == (422, "DOCUMENT_TEXT_ENCODING_UNSUPPORTED")
+
+    resaved = client.post(PARSE, files={"file": ("synthetic.txt", text.encode("utf-8"))})
+    assert resaved.status_code == 200, resaved.text
+    parsed = resaved.json()
+    normalized = text.replace("\r\n", "\n")
+    assert parsed["doc"]["text"] == normalized
+    assert [(block["source_location"]["line_number"], block["text"]) for block in parsed["blocks"]] == [
+        (number, line) for number, line in enumerate(normalized.split("\n"), 1) if line
+    ]
+    assert parsed["warnings"] == []
+
+
 def test_text_markdown_and_preview_contract(client):
     payload = b"PK description\r\n\r\n# <tag> [external](https://example.com)"
     response = client.post(f"{PARSE}?includeMarkdown=true", files={"file": ("readme.txt", payload)})
