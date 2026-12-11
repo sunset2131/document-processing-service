@@ -129,21 +129,25 @@ class WordParser:
     def read_content_control(
         self, element, parent, position: dict, relations: dict[str, Relationship]
     ) -> list[Block]:
-        blocks = []
         content = element.find(CONTROL_CONTENT)
-        if content is not None:
-            for child, _ in content_children(content):
-                name = local_name(child.tag)
-                if name in SUPPORTED:
-                    blocks.extend(self.read_block(child, parent, position, relations))
-                elif name not in {"bookmarkStart", "bookmarkEnd", "proofErr"}:
-                    self.warnings.append(
-                        warning(
-                            "WORD_BLOCK_SKIPPED",
-                            "A Word content control block was skipped.",
-                            xml_position(position, child),
-                        )
+        if content is None:
+            self.warnings.append(
+                warning("WORD_BLOCK_SKIPPED", "A Word content control has no content.", position)
+            )
+            return []
+        blocks = []
+        for child, _ in content_children(content):
+            name = local_name(child.tag)
+            if name in SUPPORTED:
+                blocks.extend(self.read_block(child, parent, position, relations))
+            elif name not in {"bookmarkStart", "bookmarkEnd", "proofErr"}:
+                self.warnings.append(
+                    warning(
+                        "WORD_BLOCK_SKIPPED",
+                        "A Word content control block was skipped.",
+                        xml_position(position, child),
                     )
+                )
         return blocks
 
     def add_paragraph_semantics(self, paragraph: Paragraph, block: Block) -> None:
